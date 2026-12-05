@@ -164,6 +164,9 @@ daemon.get_usage_info                                → { total, used, remainin
 
 想立刻刷新：`curl -X POST http://127.0.0.1:8788/v1/usage/refresh`。
 
+另外 `watch-align.mjs` 是给自己的体检脚本：跑一次就把 `/healthz` 的对齐计数（fast/replay/mismatch）和额度写一行到 `data/align-watch.log`。
+配一个每日计划任务（`schtasks /create /tn QoderBridgeAlignWatch /tr "node D:\qoder-bridge\watch-align.mjs" /sc daily /st 22:30`），过几天翻日志就知道上下文对齐有没有开始漂。
+
 ## 接口
 
 | 方法 | 路径 | 说明 |

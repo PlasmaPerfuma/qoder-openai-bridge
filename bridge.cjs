@@ -326,6 +326,9 @@ let reqSeq = 0;
 // 下一轮请求的消息历史以它为前缀 ⇒ 两边账本一致，只发新的 user 消息（省 token）；
 // 否则（换了模型/工作区导致 worker 重启、DSH 侧编辑/分支/压缩过历史）⇒ 重放一份历史让 CLI 重新对齐。
 let workerSigs = [];
+// 对齐体检：fast=直接续上下文，replay=重放历史对齐，mismatch=DSH 发来的历史与本 worker 不一致的次数。
+// 只用于 /healthz 里一眼看现状，不落盘。
+const alignStats = { fast: 0, replay: 0, plain: 0, mismatch: 0, lastAt: 0, lastKind: '' };
 const SYNC_CAP = 60000;
 
 function hash(s) { let h = 0; for (let i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; } return String(h); }
@@ -483,7 +486,7 @@ const server = http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
 
   if (req.method === 'GET' && (url === '/healthz' || url === '/')) {
-    return sendJson(res, 200, { ok: true, worker: !!worker, workerKey, pending: !!pendingCall, tools: dshTools.length, models: Object.keys(MODEL_MAP).length });
+    return sendJson(res, 200, { ok: true, worker: !!worker, workerKey, pending: !!pendingCall, tools: dshTools.length, models: Object.keys(MODEL_MAP).length, align: alignStats });
   }
   if (req.method === 'GET' && (url === '/v1/usage' || url === '/v1/credits' || url === '/usage')) {
     const snap = creditSnapshot();
@@ -569,6 +572,8 @@ const server = http.createServer(async (req, res) => {
       const prior = lastUserIdx > 0 ? msgs.slice(0, lastUserIdx) : [];
       // 对齐判定：DSH 这次给的历史是否以「本 worker 已经见过的那份历史」为前缀
       const aligned = !!(worker && !worker.killed && workerSigs.length > 0 && isPrefix(workerSigs, sigs));
+      alignStats.lastAt = Date.now();
+      if (!aligned && worker && !worker.killed && workerSigs.length > 0) alignStats.mismatch += 1;
 
       const sysHash = hash(sys);
       let sysBlock = '';
@@ -587,11 +592,17 @@ const server = http.createServer(async (req, res) => {
           if (tr) {
             base = '[HISTORY SYNC]\n以下对话已经在 DeepSeek Harness 侧发生。请把它当作既成上下文（不要复述、不要逐条回应），只回应当前这条用户消息。\n\n'
               + tr + '\n\n[END HISTORY]\n\n' + userText;
+            if (attempt === 1) alignStats.replay += 1;
+            alignStats.lastKind = 'replay';
             log('[align] replay ' + prior.length + ' msgs ' + tr.length + ' chars (attempt ' + attempt + ')');
           } else {
+            if (attempt === 1) alignStats.plain += 1;
+            alignStats.lastKind = 'plain';
             log('[align] no prior msgs, plain prompt (attempt ' + attempt + ')');
           }
         } else {
+          alignStats.fast += 1;
+          alignStats.lastKind = 'fast';
           log('[align] fast path dsh=' + sigs.length + ' seen=' + workerSigs.length);
         }
         const prompt = sysBlock + base;
