@@ -98,6 +98,103 @@ function recordCredits(o) {
   try { fs.appendFileSync(CREDIT_LOG, JSON.stringify(o) + '\n'); } catch (e) {}
 }
 
+// ===== 官方额度（Qoder CN CLI 的 daemon 通道）=====
+// 把 qoder-worker-runtime 以 --sdk 启动，它就变成一个按行 JSON 通信的守护进程：
+//   daemon.initialize → daemon.authenticate{type:'qodercli'}（借本机已登录态，不需要再登录）
+//   → daemon.get_usage_info 返回账号的真实额度（total/used/remaining/刷新时间）。
+// 这是本地记账之外唯一可信的来源；CLI 的 /usage 斜杠命令在非交互模式会直接拒答。
+// 结果缓存 10 分钟并落盘，进程重启后先用旧值顶着，不阻塞对话。
+const OFFICIAL_FILE = path.join(DATA_DIR, 'official-usage.json');
+const OFFICIAL_TTL = 10 * 60 * 1000;
+let officialCache = null;
+try { officialCache = JSON.parse(fs.readFileSync(OFFICIAL_FILE, 'utf8')); } catch (e) {}
+
+function officialShape(r) {
+  const u = (r && r.usage) || null;
+  if (!u) return null;
+  const q = u.userQuota || {};
+  return {
+    total: Number(q.total) || 0,
+    used: Number(q.used) || 0,
+    remaining: Number(q.remaining) || 0,
+    percent: Number(u.totalUsagePercentage != null ? u.totalUsagePercentage : q.percentage) || 0,
+    unit: q.unit || 'credits',
+    userType: u.userType || '',
+    exceeded: !!u.isQuotaExceeded,
+    expiresAt: u.expiresAt || null,
+    orgQuota: (u.orgResourcePackage && u.orgResourcePackage.available) ? u.orgResourcePackage : null,
+    sessionCredits: (r.session && Number(r.session.total_credits)) || 0,
+    fetchedAt: Date.now(),
+    source: 'qoder-cli-daemon'
+  };
+}
+
+let officialInflight = null;
+function fetchOfficial() {
+  if (officialInflight) return officialInflight;
+  officialInflight = new Promise(resolve => {
+    let child;
+    try {
+      child = spawn(CLI, [MJS, '--sdk'], {
+        env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1', QODER_AGENT_SDK_DAEMON: '1' }),
+        stdio: ['pipe', 'pipe', 'pipe'], cwd: DIR
+      });
+    } catch (e) { return resolve(null); }
+    let buf = '', done = false, out = null;
+    const timer = setTimeout(() => finish(null, 'timeout'), 15000);
+    function finish(val, why) {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch (e) {}
+      clearTimeout(timer);
+      if (why) log('[official] ' + why);
+      resolve(val);
+    }
+    const send = o => { try { child.stdin.write(JSON.stringify(o) + '\n'); } catch (e) {} };
+    child.on('error', e => finish(null, 'spawn failed: ' + e.message));
+    child.on('exit', () => finish(out, out ? '' : 'exited before answer'));
+    child.stderr.on('data', d => { const s = d.toString().trim(); if (s) log('[official:err] ' + s.slice(0, 200)); });
+    child.stdout.on('data', d => {
+      buf += d.toString();
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        let o; try { o = JSON.parse(line); } catch (e) { continue; }
+        if (o.type !== 'control_response') continue;
+        const r = o.response || {};
+        if (r.subtype === 'error') {
+          if (r.request_id === 'usage' || r.request_id === 'auth' || r.request_id === 'init') finish(null, 'daemon error: ' + String(r.error || '').slice(0, 140));
+          continue;
+        }
+        if (r.request_id === 'init') {
+          send({ type: 'control_request', request_id: 'auth', request: { type: 'daemon.authenticate', auth: { type: 'qodercli' } } });
+        } else if (r.request_id === 'auth') {
+          if (!r.response || r.response.authenticated === false) return finish(null, 'no local Qoder login');
+          send({ type: 'control_request', request_id: 'usage', request: { type: 'daemon.get_usage_info' } });
+        } else if (r.request_id === 'usage') {
+          out = officialShape(r.response);
+          finish(out, out ? 'ok' : 'empty usage');
+        }
+      }
+    });
+    send({ type: 'control_request', request_id: 'init', request: { type: 'daemon.initialize', daemon_protocol_version: 2, sdk_version: '1.0.61', capabilities: ['multi_session_v2', 'daemon_queries_v1'] } });
+  }).then(v => {
+    officialInflight = null;
+    if (v) {
+      officialCache = v;
+      try { fs.writeFileSync(OFFICIAL_FILE, JSON.stringify(v, null, 2)); } catch (e) {}
+    }
+    return v;
+  });
+  return officialInflight;
+}
+function officialUsage(force) {
+  const fresh = officialCache && (Date.now() - Number(officialCache.fetchedAt || 0)) < OFFICIAL_TTL;
+  if (!force && fresh) return Promise.resolve(officialCache);
+  return fetchOfficial().catch(() => officialCache || null);
+}
+
 function windowStats(records, from, to) {
   let credits = 0, requests = 0;
   for (const r of records) { if (r.at >= from && r.at < to) { credits += r.credits; requests += 1; } }
@@ -145,15 +242,39 @@ function creditSnapshot() {
   const nextWeek = new Date(w0); nextWeek.setDate(nextWeek.getDate() + 7);
   const nextMonth = new Date(m0); nextMonth.setMonth(nextMonth.getMonth() + 1);
   const last = records.length ? records[records.length - 1] : null;
+  // 月度窗口优先用官方 daemon 的数字（账号真额度）；拿不到才退回本机账本。
+  // 本地账本保留在 localMonth 里，方便对照「官方算了多少 / 桥看了多少」。
+  const localMonth = mk(m0, nextMonth, QUOTA.month);
+  let month = localMonth;
+  if (officialCache && Number(officialCache.total) > 0) {
+    const period = nextMonth.getTime() - m0.getTime();
+    const elapsed = nowMs - m0.getTime();
+    const used = Number(officialCache.used) || 0;
+    month = {
+      credits: used, requests: localMonth.requests,
+      percent: Number(officialCache.percent), quota: Number(officialCache.total),
+      remaining: Number(officialCache.remaining), unit: officialCache.unit || 'credits',
+      periodStart: m0.getTime(), resetsAt: new Date(Number(officialCache.expiresAt) || nextMonth).toISOString(),
+      source: 'official', fetchedAt: officialCache.fetchedAt,
+    };
+    // 按官方已用速度外推到周期结束；样本太少（不足 2%）不外推，避免吓人。
+    if (elapsed > Math.max(period * 0.02, 30 * 60 * 1000) && used > 0) {
+      const proj = Math.round(used / elapsed * period * 100) / 100;
+      month.forecastCredits = proj;
+      month.forecastPercent = Math.round(proj / Number(officialCache.total) * 1000) / 10;
+    }
+  }
   return {
     ok: true, currency: 'CNY', generatedAt: now.toISOString(),
     resetDay: QUOTA.resetDay, resetHour: QUOTA.resetHour,
     today: mk(d0, nextDay, QUOTA.day),
     week: mk(w0, nextWeek, QUOTA.week),
-    month: mk(m0, nextMonth, QUOTA.month),
+    month,
+    localMonth,
     last: last ? { credits: last.credits, model: last.model, at: last.at, contextRatio: last.contextRatio } : null,
     contextRatio: lastContextRatio,
-    totalRecords: records.length
+    totalRecords: records.length,
+    official: officialCache
   };
 }
 
@@ -365,7 +486,20 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, worker: !!worker, workerKey, pending: !!pendingCall, tools: dshTools.length, models: Object.keys(MODEL_MAP).length });
   }
   if (req.method === 'GET' && (url === '/v1/usage' || url === '/v1/credits' || url === '/usage')) {
-    return sendJson(res, 200, creditSnapshot());
+    const snap = creditSnapshot();
+    // 额度走官方 daemon；最多等 6 秒，超时就先用上次缓存，不拖住面板。
+    const fresh = officialCache && (Date.now() - Number(officialCache.fetchedAt || 0)) < OFFICIAL_TTL;
+    if (!fresh) {
+      const o = await Promise.race([officialUsage(false), new Promise(r => setTimeout(() => r(null), 6000))]);
+      if (o) snap.official = o;
+    }
+    return sendJson(res, 200, snap);
+  }
+  if (req.method === 'POST' && url === '/v1/usage/refresh') {
+    const o = await officialUsage(true);
+    const snap = creditSnapshot();
+    if (o) snap.official = o;
+    return sendJson(res, 200, snap);
   }
   if (req.method === 'GET' && url === '/v1/models') {
     return sendJson(res, 200, { object: 'list', data: Object.keys(MODEL_MAP).map(id => ({ id, object: 'model', owned_by: 'qoder-bridge' })) });

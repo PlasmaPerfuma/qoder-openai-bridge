@@ -1,17 +1,22 @@
 # qoder-openai-bridge
 
-把本机已登录的 **Qoder CN** 变成一个 **OpenAI 兼容**接口（`http://127.0.0.1:8788/v1`），
-让任何会说 `/chat/completions` 的客户端（DeepSeek Harness、Codex、OpenCode、脚本……）用上你的 Qoder 额度。
+这个桥能把**你电脑上已经登录的 Qoder CN**变成一个 OpenAI 兼容接口，地址是 `http://127.0.0.1:8788/v1`。
 
-> Qoder 只出脑子，手还是宿主程序的：桥把宿主的工具转给 Qoder 决策，真正的读写文件仍由宿主执行。
+任何会调 `/chat/completions` 的客户端（DeepSeek Harness、Codex、OpenCode、你自己写的脚本……）都可以直接连上来，用你的 Qoder 额度跑模型。
+
+> Qoder 只负责出主意，动手的还是宿主程序。桥把宿主的工具交给 Qoder 来选，真正读写文件的是宿主。
 
 ## 为什么需要它
 
-Qoder 官方给的是 **Agent SDK**（`@qoder-ai/qoder-agent-sdk`）和 Cloud Agents API，
-它们都是「会话 / Agent」级别的接口，**没有**给个人用户的 OpenAI 兼容模型接口。
-所以想让别的 harness 直接把它当模型用，就得在中间放一个翻译层——就是这个桥。
+Qoder 官方提供的是 **Agent SDK**（`@qoder-ai/qoder-agent-sdk`）和 Cloud Agents API。
+
+这两个都是「会话 / Agent」级别的接口，**没有**面向个人用户的 OpenAI 兼容模型接口。
+
+所以，想让别的 harness 把 Qoder 当成一个普通模型来用，中间就得有个东西做翻译。这个桥就是干这个的。
 
 ## 原理
+
+先看一遍请求的完整流程：
 
 ```
 客户端 POST /v1/chat/completions (带 tools)
@@ -22,23 +27,29 @@ Qoder 官方给的是 **Agent SDK**（`@qoder-ai/qoder-agent-sdk`）和 Cloud Ag
                       └─> Qoder 继续生成 → 最终文本返回
 ```
 
-关键在于：**Qoder CLI 的 `tool_use` 事件，和 OpenAI 的 `tool_calls` 是同构的**。
-于是不需要逆向它的网关、也不需要伪造签名——只要给它一套「假工具」，让它自己决定调谁。
+这里最关键的一点是：**Qoder CLI 的 `tool_use` 事件，和 OpenAI 的 `tool_calls` 其实是同一个结构**。
+
+所以桥既不用逆向 Qoder 的网关，也不用伪造签名。
+
+做法很简单：给 Qoder CLI 一套「假工具」，它想调哪个，桥就记下来，再翻译成 OpenAI 格式交给客户端去执行。
 
 ## 特性
 
-- **OpenAI 兼容**：`/v1/chat/completions`（含 SSE 分块）、`/v1/models`、`/v1/usage`
+- **OpenAI 兼容**：提供 `/v1/chat/completions`（含 SSE 分块）、`/v1/models`、`/v1/usage`
 - **工具往返**：客户端声明的任意工具都能被 Qoder 调用，参数原样透传
-- **工作区跟随**：从消息里抓 `Current working directory: "..."` 设为 CLI 的 cwd，变了自动重启 worker
-- **上下文对齐**：用消息指纹判断「CLI 那边的账本是否和客户端一致」，一致就只发新消息；不一致（换模型、换目录、客户端压缩过历史）就重放一段 transcript 对齐
+- **工作区跟随**：从消息里抓 `Current working directory: "..."` 设为 CLI 的 cwd，目录变了会自动重启 worker
+- **上下文对齐**：用消息指纹判断「CLI 那边的记录是否和客户端一致」。一致就只发新消息；不一致（换模型、换目录、客户端压缩过历史）就重放一段 transcript 对齐
 - **多模型**：一个 DSH/OpenAI 的 model id 对应一个 Qoder `-m` 模型名
-- **用量记账**：每次请求的 credits 落到 `data/credits.jsonl`，`/v1/usage` 按日/周/套餐周期汇总
+- **官方额度**：桥在后台跑 Qoder CN CLI 的 daemon 通道，直接问官方要账号额度（总量 / 已用 / 剩余 / 刷新时间），不用你自己填分母
+- **本地记账**：每次请求的 credits 同时写到 `data/credits.jsonl`，和官方数字并排存着，方便核对有没有请求漏记
 
 ## 环境要求
 
 - Windows（当前版本依赖 Qoder CN 桌面端的安装结构）
-- 本机装好 **Qoder CN** 并已登录（打开客户端登录一次即可）
-- Node.js 18+（桥自己 **不会** 拉起 Qoder 的登录流程；未登录时 CLI 会报 `Not logged in`）
+- 本机装好 **Qoder CN** 并已登录（打开客户端登录一次就行）
+- Node.js 18+
+
+注意：桥自己**不会**拉起 Qoder 的登录流程。没登录的话，CLI 会报 `Not logged in`。
 
 ## 启动
 
@@ -47,9 +58,11 @@ Qoder 官方给的是 **Agent SDK**（`@qoder-ai/qoder-agent-sdk`）和 Cloud Ag
 start-bridge.cmd
 ```
 
-无窗口常驻：双击 `start-bridge-silent.vbs`（想开机自启就把它的快捷方式丢进 shell:startup）。
+想无窗口常驻，双击 `start-bridge-silent.vbs`。
 
-看到下面的日志就算成功：
+想开机自启，把它的快捷方式丢进 `shell:startup`。
+
+看到下面这样的日志，就说明起来了：
 
 ```
 [init] cli=C:\Users\you\AppData\Local\Programs\Qoder CN\Qoder CN.exe
@@ -57,7 +70,7 @@ start-bridge.cmd
 listening on http://127.0.0.1:8788
 ```
 
-自测：
+可以自己测一下：
 
 ```bash
 curl http://127.0.0.1:8788/v1/models
@@ -65,6 +78,8 @@ curl http://127.0.0.1:8788/v1/usage
 ```
 
 ## 接入客户端
+
+下面三段是能直接抄的，仓库 `examples/` 里也有同名文件。
 
 ### DeepSeek Harness
 
@@ -121,13 +136,33 @@ print(c.chat.completions.create(model="qoder-auto",
 | 环境变量 | `QODER_WORKER_MJS` | `qoder-worker-runtime*.mjs` 路径（默认在安装目录里自动找） |
 | 环境变量 | `QODER_BRIDGE_CONFIG` | 配置文件路径，默认 `data/config.json` |
 | data/config.json | `cli` / `workerMjs` | 同上，不想设环境变量就写这里 |
-| data/quota.json | `day` / `week` / `month` / `resetDay` | 额度分母与套餐刷新日（Qoder CN 是每月 17 号 0 点），不填只显示绝对消耗 |
+| data/quota.json | `day` / `week` / `month` / `resetDay` | 本机账本的分母与套餐刷新日；拿到官方额度后分母以官方为准，这里只影响日/周窗口和 `localMonth` |
+| 环境变量 | `QODER_QUOTA_DAY` / `QODER_QUOTA_WEEK` / `QODER_QUOTA_MONTH` | 同上的环境变量写法 |
+| 环境变量 | `QODER_QUOTA_RESET_DAY` | 套餐刷新日，Qoder CN 是每月 17 号 0 点（默认 17） |
 
-`data/quota.json` 示例：
+`data/quota.json` 的写法示例：
 
 ```json
 { "month": 3000, "resetDay": 17, "resetHour": 0 }
 ```
+
+## 额度是怎么查的
+
+早先只能靠桥自己记账（也保留着）：每次请求 Qoder 在 `result` 事件里回一个 `total_credits`，桥累加成日/周/月。
+
+但这样只能看到「经过这个桥的请求」，你在 Qoder 客户端或别的地方花的 credit 是看不到的。
+
+现在的做法是直接问官方：桥在后台用 `Qoder CN.exe` 起一个 daemon 模式的 CLI 进程（`ELECTRON_RUN_AS_NODE=1` + `--sdk`），然后按顺序发三条消息——
+
+```
+daemon.initialize   { daemon_protocol_version: 2, sdk_version, capabilities }
+daemon.authenticate { auth: { type: "qodercli" } }   → 直接复用本机已登录的账号，不用再登录
+daemon.get_usage_info                                → { total, used, remaining, percent, expiresAt, ... }
+```
+
+拿到之后缓存 10 分钟，写进 `data/official-usage.json`，再并进 `/v1/usage` 的 `month` 窗口（`month.source = "official"`，本地账本挪到 `month.localMonth`）。
+
+想立刻刷新：`curl -X POST http://127.0.0.1:8788/v1/usage/refresh`。
 
 ## 接口
 
@@ -135,14 +170,20 @@ print(c.chat.completions.create(model="qoder-auto",
 | --- | --- | --- |
 | POST | `/v1/chat/completions` | OpenAI 兼容；支持 `tools`、`stream` |
 | GET | `/v1/models` | 当前映射的模型列表 |
-| GET | `/v1/usage` | 日/周/套餐周期的 credits 汇总与月末预测 |
+| GET | `/v1/usage` | 日/周/套餐周期的 credits 汇总；`month` 是官方额度（拿不到时退回本地账本） |
+| POST | `/v1/usage/refresh` | 强制刷新官方额度，绕开 10 分钟缓存 |
 
 ## 与官方 SDK 的关系
 
-Qoder 官方有 `@qoder-ai/qoder-agent-sdk`（TS/Python），它会替你起 `qodercli`、流式回传消息，
-还带 **credits / 额度查询** 接口——比这个桥「自己记账」的做法干净得多。
-这个移植版选择直接驱动 CLI 的 `--print --output-format stream-json`，是因为它在 DSH 这种
-「宿主自己执行工具」的场景里更容易把工具循环拦下来；如果你在做新东西，优先考虑官方 SDK。
+Qoder 官方有一个 `@qoder-ai/qoder-agent-sdk`（TS/Python）。
+
+它会替你启动 `qodercli`、流式回传消息，还自带 **credits / 额度查询**接口。
+
+单看这一点，官方 SDK 比这个桥「自己记账」的做法要干净得多。
+
+这个移植版之所以直接驱动 CLI 的 `--print --output-format stream-json`，是因为在 DSH 这种「宿主自己执行工具」的场景里，这样更容易把工具循环拦下来。
+
+如果你是在做新东西，优先考虑官方 SDK。
 
 ## 已知限制
 
@@ -154,9 +195,11 @@ Qoder 官方有 `@qoder-ai/qoder-agent-sdk`（TS/Python），它会替你起 `qo
 
 ## 注意
 
-这个桥使用的是**你自己本机上已登录的 Qoder 账号**，消耗的是你自己的 credits。
-请只在本机使用，不要把端口暴露到公网，也不要拿它做账号共享或转售——
-那会违反 Qoder 的服务条款，也可能让你自己的账号被风控。
+这个桥用的是**你自己本机上已登录的 Qoder 账号**，花的是你自己的 credits。
+
+请只在本机用。不要把端口暴露到公网，也不要拿它做账号共享或转售。
+
+那样会违反 Qoder 的服务条款，你自己的账号也可能被风控。
 
 ## 许可
 
