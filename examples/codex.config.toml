@@ -1,0 +1,12 @@
+# ~/.codex/config.toml
+model = "qoder-auto"
+model_provider = "qoder"
+# 上下文/输出上限按需覆盖（Qoder 侧 model_max_output_tokens 一般是 32000）
+# model_context_window = 200000
+# model_max_output_tokens = 32000
+
+[model_providers.qoder]
+name = "Qoder (local bridge)"
+base_url = "http://127.0.0.1:8788/v1"
+env_key = "QODER_BRIDGE_KEY"
+wire_api = "chat"

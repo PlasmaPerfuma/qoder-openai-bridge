@@ -1,0 +1,22 @@
+# 加进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 llm-pi-ai.config.providers
+- id: qoder-bridge
+  displayName: Qoder (桥)
+  api: openai-completions
+  baseURL: http://127.0.0.1:8788/v1
+  apiKeyEnv: QODER_BRIDGE_KEY
+  models:
+    - qoder-auto
+    - qoder-fast
+    - qoder-qwen4-max
+    - qoder-qwen3.8-max
+    - qoder-qwen3.8-flash
+    - qoder-minimax-m4
+    - qoder-step-5
+    - qoder-deepseek-v4-pro
+    - qoder-deepseek-flash
+    - qoder-glm-5.4
+    - qoder-glm-5.3
+    - qoder-glm-5.3-flash
+    - qoder-kimi-k3.1-pro
+    - qoder-kimi-k2.8-preview
+    - qoder-minimax-m3.1-flash
