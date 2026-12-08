@@ -42,6 +42,10 @@ Qoder 官方提供的是 **Agent SDK**（`@qoder-ai/qoder-agent-sdk`）和 Cloud
 - **多模型**：一个 DSH/OpenAI 的 model id 对应一个 Qoder `-m` 模型名
 - **官方额度**：桥在后台跑 Qoder CN CLI 的 daemon 通道，直接问官方要账号额度（总量 / 已用 / 剩余 / 刷新时间），不用你自己填分母
 - **本地记账**：每次请求的 credits 同时写到 `data/credits.jsonl`，和官方数字并排存着，方便核对有没有请求漏记
+- **用量回传**：`usage` 里带 token 估算、credits、上下文占比和耗时。Qoder 只回 credits 和 `context_usage_ratio`，所以 prompt token 用「模型窗口 × 占比」推，completion token 按字符数估（约 3 字符/token）——够客户端显示成本和速度，不是精确账。流式请求带 `stream_options.include_usage` 时，按 OpenAI 规范在结尾补一个 `choices: []` 的 usage 块
+- **压缩不丢会话（rebind）**：客户端把历史折成摘要后，「首条 user 消息」的指纹会变，会话键跟着变。桥用「最近消息的签名重合度」把请求认回原来的 CLI worker——不用冷启 14 秒，也不用重放一遍上下文
+- **重放上限随窗口**：首轮全量重放默认 120 万字符，并按每个模型自己的上下文窗口收敛（窗口 × 1.2，最少 12 万）。历史里的图片会显式写成「这里原本有图，但重放只传文字」，不会静默变成 `[image_url]` 让模型瞎猜
+- **外部守护**：`watchdog-bridge.cjs` 每 60 秒探一次 `/healthz`，连续两次不通就按端口找到卡住的进程、杀掉、静默重启（桥自己假死时只有外部能救）
 
 ## 环境要求
 
@@ -61,6 +65,18 @@ start-bridge.cmd
 想无窗口常驻，双击 `start-bridge-silent.vbs`。
 
 想开机自启，把它的快捷方式丢进 `shell:startup`。
+
+建议同时挂一个外部守护（桥假死时进程还在、端口还占着，自己救不了自己）：
+
+```bat
+:: 无窗口常驻
+wscript start-watchdog-silent.vbs
+
+:: 或者注册成登录自启（只对当前用户、不需要管理员）
+schtasks /create /tn QoderBridgeWatchdog /tr "wscript.exe \"%CD%\start-watchdog-silent.vbs\"" /sc onlogon /rl limited /f
+```
+
+守护的日志在 `logs/watchdog.log`：正常每 60 秒一行健康，异常时会写 `healthz FAIL #n`、`killing wedged pid=...`、`after restart: ok=true`。
 
 看到下面这样的日志，就说明起来了：
 
@@ -139,6 +155,11 @@ print(c.chat.completions.create(model="qoder-auto",
 | data/quota.json | `day` / `week` / `month` / `resetDay` | 本机账本的分母与套餐刷新日；拿到官方额度后分母以官方为准，这里只影响日/周窗口和 `localMonth` |
 | 环境变量 | `QODER_QUOTA_DAY` / `QODER_QUOTA_WEEK` / `QODER_QUOTA_MONTH` | 同上的环境变量写法 |
 | 环境变量 | `QODER_QUOTA_RESET_DAY` | 套餐刷新日，Qoder CN 是每月 17 号 0 点（默认 17） |
+| 环境变量 | `QODER_REPLAY_CAP` | 首轮全量重放的字符上限（默认 1200000），实际还会按模型窗口收敛 |
+| 环境变量 | `QODER_REPLAY_MSG_CAP` | 重放时单条消息的字符上限（默认 24000） |
+| 环境变量 | `QODER_WATCHDOG_INTERVAL_MS` | 守护探活间隔（默认 60000） |
+| 环境变量 | `QODER_WATCHDOG_TIMEOUT_MS` | 守护单次探活超时（默认 8000） |
+| 环境变量 | `QODER_WATCHDOG_DRYRUN=1` | 守护只记日志、不杀进程不重启（排查用） |
 
 `data/quota.json` 的写法示例：
 
@@ -191,10 +212,10 @@ Qoder 官方有一个 `@qoder-ai/qoder-agent-sdk`（TS/Python）。
 ## 已知限制
 
 - **不是真流式**：CLI 的流是「思考→工具→文本」事件流，转成 OpenAI 分块时是按段下发，不是逐 token。
-- **没有 token 账**：`usage` 里的 token 全是 0，Qoder 只回 credits。上下文占用比例是 CLI 自己报的估算值。
-- **图片输入未支持**（CLI 有 `--attachment`，桥还没接）。
+- **token 是估算**：`usage` 里的 prompt token 由「窗口 × 上下文占比」推出来，completion token 按字符数估。credits 是准的，token 只用于显示。
+- **历史图片看不到**：当前这条消息的图能传（base64 或 URL），但重放历史时只传文字，图片位置会留一个显式说明。
 - **身份覆盖不总是生效**：`--system-prompt` 能压住多数模型，Kimi 仍会自称 Kimi。
-- **单 worker**：同一时刻只有一个 CLI 进程，并发请求会排队。
+- **一个会话一个 worker**：同一会话内的请求串行排队，不同会话（主会话 / 子代理）各跑各的；worker 冷启动约 14 秒，靠 rebind 尽量复用。
 
 ## 注意
 

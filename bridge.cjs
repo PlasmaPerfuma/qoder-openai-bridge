@@ -296,6 +296,25 @@ const MODEL_MAP = {
   'qoder-minimax-m3.1-flash': 'MiniMax-M3.1-Flash'
 };
 
+// 模型真实上下文上限：读 probe 落盘的上游 maxInputTokens（1M/200k/180k/96k），缺省 200k；QODER_CTX_CAP 封顶。
+// 只影响 spawn 时的 --context-window（CLI 默认 200k），DSH 侧的 contextWindow 是另一份声明值。
+const CTX_BY_MODEL = (() => {
+  const out = {};
+  let probe = null;
+  try { probe = JSON.parse(fs.readFileSync(path.join(DIR, 'data', 'models-probe.json'), 'utf8')); } catch (e) {}
+  const list = (probe && ((probe.response && probe.response.models) || probe.models)) || [];
+  for (const m of list) {
+    const n = Number(m && m.maxInputTokens);
+    if (m && m.displayName && n > 0) out[String(m.displayName)] = n;
+  }
+  return out;
+})();
+const CTX_CAP = Number(process.env.QODER_CTX_CAP || 1000000);
+function contextWindowFor(model) {
+  const n = Number(CTX_BY_MODEL[model]) || Number(process.env.QODER_CONTEXT_WINDOW || 0) || 200000;
+  return Math.min(n, CTX_CAP);
+}
+
 const IDENTITY = [
   'You are running as the model behind an OpenAI-compatible host application. The host drives the conversation; you are the model it calls.',
   'Do not claim to be Qoder, QoderCN, or a product of Alibaba. Beyond that, describe yourself however is truthful for you (model name and vendor are fine) — just make clear you are operating inside the host application.',
@@ -311,60 +330,206 @@ const log = (...a) => {
   try { fs.appendFileSync(path.join(LOGDIR, 'bridge-' + new Date().toISOString().slice(0, 10) + '.log'), line + '\n'); } catch (e) {}
 };
 
-let dshTools = [];
-let worker = null;
-let workerKey = '';
-let workerBuf = '';
-let pendingCall = null;
-let turnResolver = null;
-let turnAccum = '';
-let turnThinking = '';
-let lastSysHash = '';
-let lastMaxTokens = 32000;
-let reqSeq = 0;
-// 上下文对齐：workerSigs = 当前 worker 已经"见过"的 DSH 消息指纹序列。
-// 下一轮请求的消息历史以它为前缀 ⇒ 两边账本一致，只发新的 user 消息（省 token）；
-// 否则（换了模型/工作区导致 worker 重启、DSH 侧编辑/分支/压缩过历史）⇒ 重放一份历史让 CLI 重新对齐。
-let workerSigs = [];
-// 对齐体检：fast=直接续上下文，replay=重放历史对齐，mismatch=DSH 发来的历史与本 worker 不一致的次数。
-// 只用于 /healthz 里一眼看现状，不落盘。
-const alignStats = { fast: 0, replay: 0, plain: 0, mismatch: 0, lastAt: 0, lastKind: '' };
+
+// ============================================================
+// 会话池（L1/L2/L3）
+// L1：一个 DSH 会话（或子代理）= 一个独立 CLI worker，按会话键隔离历史；
+// L2：worker 首轮无条件全量重放 transcript（REPLAY_CAP 大帽）免得丢上下文；
+// L3：每个 worker 自己持一份 sigs / pendingCall / 当前 turn，worker 内互斥串行。
+//     不再有全局 turnResolver —— 那东西被并发覆盖就是「超时 + 答非所问」的根。
+// ============================================================
+const MAX_SESSIONS = Number(process.env.QODER_MAX_SESSIONS || 5);
+const SESSION_IDLE_MS = Number(process.env.QODER_SESSION_IDLE_MS || 10 * 60 * 1000);
+const QUEUE_MAX = Number(process.env.QODER_QUEUE_MAX || 8);
+const WATCHDOG_MS = Number(process.env.QODER_WATCHDOG_MS || 240 * 1000);
+// 一个 MCP 工具调用最长挂多久。CLI 侧自己的 idle timeout 是 30 分钟，宿主工具卡死时它就
+// 悬在那里；桥这边如果不清，之后所有 tool_call 都会被「busy」拒掉，会话直接假死。
+const TOOL_TTL_MS = Number(process.env.QODER_TOOL_TTL_MS || 30 * 60 * 1000);
+// 新 tool_call 撞上旧 pending 时的宽限期：短于它就是模型的并行工具调用（正常，拒绝掉即可），
+// 长于它说明宿主侧早就没人要这个结果了（卡死/超时），必须清掉重来。
+const TOOL_GRACE_MS = Number(process.env.QODER_TOOL_GRACE_MS || 90 * 1000);
+const HEARTBEAT_MS = Number(process.env.QODER_HEARTBEAT_MS || 15000);
+// 首轮全量重放的上限（字符）。旧值 200000 在 1M 窗口的模型上白白截掉一半历史；
+// 现在默认放到 1200000，并按每个会话自己的 contextWindow 再收敛（见 handleChat 里 replayCap）。
+const REPLAY_CAP = Number(process.env.QODER_REPLAY_CAP || 1200000);
+const REPLAY_MSG_CAP = Number(process.env.QODER_REPLAY_MSG_CAP || 24000);
+const SYS_CAP = Number(process.env.QODER_SYS_CAP || 60000);
 const SYNC_CAP = 60000;
+// 尾部窗口：DSH 的 ACP 层会把「工具结果 + 一条新 user 消息」塞进同一个请求
+// （billion-context 的压缩 nudge、system-reminder 都是这么进来的），
+// 所以找 tool 消息时不能只看最后一条。窗口取 4：再大就容易把上一轮的历史 tool 消息认成回灌。
+const TAIL_SCAN = Number(process.env.QODER_TAIL_SCAN || 4);
+
+// DSH 每轮会在用户消息后面追加「注入型 user 消息」：
+//   - 「Time sampled while preparing turn N, step 1: ...」时间/时区采样
+//   - 「可能相关的记忆，仅供参考：...」记忆注入
+//   - 「<system-reminder>...」会话提醒
+// 这些不是用户说的话，绝不能当成「当前这条用户消息」送进 CLI —— 否则 CLI 把一句时区说明
+// 当成用户请求，回出来的就是上一轮的答案（= 输入输出错位）。
+const ANNOTATION_RES = [
+  /^Time sampled while preparing turn\b/,
+  /^可能相关的记忆，仅供参考/,
+  /^<system-reminder>/,
+  /^\[system-reminder\]/,
+];
+// 补历史上下文时同样要滤掉这些噪音，以及 ACP/记忆插件塞进来的命令式文本
+// （模型会把「efficiency nudge to compress early」当成当前指令去压缩，而不是回答用户）。
+const NOISE_RES = ANNOTATION_RES.concat([
+  /\[meow-memory-reflect\]/,
+  /efficiency nudge to compress early/i,
+  /TIER 2 DISTILLATION/,
+]);
+function isAnnotation(t) {
+  const s = String(t || '').trim();
+  if (!s) return false;
+  return ANNOTATION_RES.some(re => re.test(s));
+}
+function isNoiseMsg(m) {
+  if (!m || m.role !== 'user') return false;
+  const s = String(textOf(m.content) || '').trim();
+  if (!s) return false;
+  return NOISE_RES.some(re => re.test(s.slice(0, 400)));
+}
+
+const HISTORY_HEAD = '[HISTORY SYNC]\n以下对话已经在 DeepSeek Harness 侧发生。请把它当作既成上下文（不要复述、不要逐条回应），只回应当前这条用户消息。\n\n';
+const HISTORY_TAIL = '\n\n[END HISTORY]\n\n';
+
+let dshTools = [];
+let sessSeq = 0;
+let reqSeq = 0;
+const sessions = new Map();   // convKey -> sess
+const byId = new Map();       // sessId  -> sess（供 tool_call 按 worker 归属路由）
+const callIndex = new Map();  // tool_call id -> sess（供 tool_result 回灌归属）
+const alignStats = { fast: 0, replay: 0, plain: 0, mismatch: 0, rebind: 0, lastAt: 0, lastKind: '' };
 
 function hash(s) { let h = 0; for (let i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; } return String(h); }
 
-function killWorker(why) {
-  if (worker) { log('[worker] kill (' + why + ')'); try { worker.kill(); } catch (e) {} worker = null; }
-  workerKey = '';
-  lastSysHash = '';
-  workerSigs = [];
-}
-
-// 单条消息的指纹：角色 + 长度 + 内容哈希（够判"两边看到的是不是同一份历史"）
 function sigOf(m) {
   const c = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
   return String((m && m.role) || '') + ':' + c.length + ':' + hash(c);
 }
+
 function isPrefix(a, b) {
   if (!a || !b || a.length > b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
+
+// 会话键 rebind：convKey 里带「首条 user 消息」的指纹，而 billion-context 的 ACP 压缩会把
+// transcript 头部折成摘要 —— 指纹一变 sessions.get 就落空，白丢 worker（冷启 14s + 全量重放）。
+// 压缩只动头部、最近几条消息的文字不变，所以用「尾部签名重合度」把新键认回老会话。
+function tailOverlap(oldSigs, newSigs) {
+  if (!oldSigs || !oldSigs.length || !newSigs || !newSigs.length) return 0;
+  const set = new Set(newSigs);
+  const tail = oldSigs.slice(-8);
+  let n = 0;
+  for (const s of tail) if (set.has(s)) n++;
+  return n;
+}
+
+function tryRebind(newKey, newSigs, baseKey) {
+  let best = null, bestN = 0;
+  for (const s of sessions.values()) {
+    if (s.dead || s.key === newKey) continue;
+    if (!baseKey || s.baseKey !== baseKey) continue;   // 工作区/模型/工具集/上限必须一致
+    if (!s.sigs || !s.sigs.length) continue;
+    const n = tailOverlap(s.sigs, newSigs);
+    const tailLen = Math.min(s.sigs.length, 8);
+    const need = Math.max(2, Math.ceil(tailLen * 0.6));  // 尾部 60% 重合才算同一个会话
+    if (n >= need && n > bestN) { best = s; bestN = n; }
+  }
+  if (!best) return null;
+  sessions.delete(best.key);
+  best.key = newKey;
+  best.sigs = newSigs;
+  sessions.set(newKey, best);
+  alignStats.rebind = (alignStats.rebind || 0) + 1;
+  log('[session] rebind ' + best.id + ' tail-overlap=' + bestN + ' (convKey 变脸，复用已有 worker，免冷启)');
+  return best;
+}
+
+function textOf(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map(b => (b && typeof b.text === 'string') ? b.text : ('[' + ((b && b.type) || 'part') + ']')).join('\n');
+  if (c == null) return '';
+  return JSON.stringify(c);
+}
+
+// 只取文字部分：图片块不能摊成 "[image_url]" 混进正文（视觉走独立 image content block）
+function textOnly(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.filter(b => b && typeof b.text === 'string').map(b => b.text).join('\n');
+  if (c == null) return '';
+  return JSON.stringify(c);
+}
+
+// 历史重放专用：图片块不能静默变成 "[image_url]"，要明确告诉模型「这里原本有图，但没随重放传过来」，
+// 否则模型会以为自己看过那张图，凭文字猜内容。
+function historyText(c) {
+  if (typeof c === 'string') return c;
+  if (c == null) return '';
+  if (!Array.isArray(c)) return JSON.stringify(c);
+  const parts = [];
+  for (const b of c) {
+    if (!b) continue;
+    if (typeof b.text === 'string') parts.push(b.text);
+    else if (b.type === 'image_url' || b.type === 'image') parts.push('[图片：历史记录里有 1 张图，但重放只传文字，你看不到它]');
+  }
+  return parts.join('\n');
+}
+
+// 从 OpenAI 风格 content 抠图片块（data URL 或 http URL）
+function imagePartsOf(c) {
+  if (!Array.isArray(c)) return [];
+  const out = [];
+  for (const b of c) {
+    if (!b || (b.type !== 'image_url' && b.type !== 'image')) continue;
+    const u = typeof b.image_url === 'string' ? b.image_url
+      : (b.image_url && b.image_url.url) ? b.image_url.url
+        : (typeof b.url === 'string' ? b.url : '');
+    if (!u) continue;
+    const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(u);
+    if (m) out.push({ media_type: m[1].toLowerCase(), data: m[2] });
+    else if (/^https?:\/\//i.test(u)) out.push({ url: u });
+  }
+  return out;
+}
+
+const MAX_IMG_BYTES = Number(process.env.QODER_MAX_IMAGE_BYTES || 8 * 1024 * 1024);
+// 远端图片必须先取回 base64：CLI 的 image block 走 base64 最稳
+async function materializeImages(imgs) {
+  const out = [];
+  for (const im of imgs) {
+    if (im.data) { out.push({ media_type: im.media_type || 'image/png', data: im.data }); continue; }
+    try {
+      const r = await Promise.race([
+        fetch(im.url, { redirect: 'follow' }),
+        new Promise((_, j) => setTimeout(() => j(new Error('timeout 15s')), 15000))
+      ]);
+      if (!r.ok) { log('[img] fetch HTTP ' + r.status + ' -> dropped ' + String(im.url).slice(0, 120)); continue; }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > MAX_IMG_BYTES) { log('[img] too large ' + buf.length + 'B -> dropped'); continue; }
+      const ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() || 'image/png';
+      out.push({ media_type: ct, data: buf.toString('base64') });
+    } catch (e) {
+      log('[img] fetch failed (' + e.message + ') -> dropped ' + String(im.url).slice(0, 120));
+    }
+  }
+  return out;
+}
+
 // 把 DSH 的历史压成一段可读 transcript（给 CLI 补上下文用）
-function transcriptOf(msgs, cap) {
+function transcriptOf(msgs, cap, msgCap) {
   const out = [];
   let total = 0;
   for (const m of msgs) {
     if (!m) continue;
     const role = String(m.role || '');
     if (role === 'system') continue;
-    let c;
-    if (typeof m.content === 'string') c = m.content;
-    else if (Array.isArray(m.content)) c = m.content.map(b => (b && typeof b.text === 'string') ? b.text : ('[' + (b && b.type || 'part') + ']')).join('\n');
-    else c = JSON.stringify(m.content || '');
-    c = String(c || '').trim();
+    if (isNoiseMsg(m)) continue;
+    let c = String(historyText(m.content) || '').trim();
     if (!c) continue;
-    if (c.length > 6000) c = c.slice(0, 6000) + ' …(截断)';
+    if (c.length > msgCap) c = c.slice(0, msgCap) + ' …(截断)';
     const label = role === 'user' ? 'USER' : role === 'assistant' ? 'ASSISTANT' : role === 'tool' ? 'TOOL RESULT' : role.toUpperCase();
     const chunk = '### ' + label + '\n' + c;
     if (total + chunk.length > cap) { out.push('### …（更早的内容已省略）'); break; }
@@ -373,72 +538,376 @@ function transcriptOf(msgs, cap) {
   }
   return out.join('\n\n');
 }
-function startWorker(key, cwd, qoderModel, maxTokens) {
-  if (worker && !worker.killed && workerKey === key) return worker;
-  if (worker) killWorker('key changed');
-  const cfgPath = path.join(DIR, 'mcp-config.generated.json');
-  fs.writeFileSync(cfgPath, JSON.stringify({ mcpServers: { bridge: { command: NODE, args: [path.join(DIR, 'mcp-bridge.cjs')], env: { BRIDGE_INTERNAL_PORT: String(PORT) } } } }, null, 2), 'utf8');
+
+// ---------- 会话生命周期 ----------
+
+function createSession(key, o) {
+  const sess = {
+    id: 's' + (++sessSeq).toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+    key,
+    cwd: o.cwd, qoderModel: o.qoderModel, maxTokens: o.maxTokens, baseKey: o.baseKey || '',
+    contextWindow: o.contextWindow || contextWindowFor(o.qoderModel),
+    worker: null, buf: '', effort: null, cliSid: '', resumeSid: '',
+    sigs: [], sysHash: '', replayDone: false,
+    busy: false, queue: [], turn: null, pendingCall: null, stash: null,
+    drifted: false, live: null,
+    createdAt: Date.now(), lastUsed: Date.now(), turns: 0, dead: false
+  };
+  sessions.set(key, sess);
+  byId.set(sess.id, sess);
+  log('[session] new ' + sess.id + ' model=' + sess.qoderModel + ' cwd=' + sess.cwd);
+  return sess;
+}
+
+function evictIfNeeded() {
+  while (sessions.size >= MAX_SESSIONS) {
+    const idle = [...sessions.values()]
+      .filter(s => !s.busy && !s.queue.length && !s.turn && !s.pendingCall)
+      .sort((a, b) => a.lastUsed - b.lastUsed);
+    if (!idle.length) break;
+    destroySession(idle[0], 'lru max=' + MAX_SESSIONS);
+  }
+}
+
+function destroySession(sess, why) {
+  if (sess.dead) return;
+  if (sess.busy || sess.queue.length || sess.turn || sess.pendingCall) {
+    // 有在用的人（或有工具调用正等着客户端回灌）就不拆，否则 CLI 会一直等这个 tool，客户端下次带旧 id 回来必然对不上
+    log('[session] destroy skipped ' + sess.id + ' (' + why + ') busy' + (sess.pendingCall ? '/pendingTool' : ''));
+    return;
+  }
+  sess.dead = true;
+  log('[session] destroy ' + sess.id + ' (' + why + ') turns=' + sess.turns);
+  sessions.delete(sess.key);
+  byId.delete(sess.id);
+  for (const [k, v] of callIndex) if (v === sess) callIndex.delete(k);
+  dropPending(sess, 'session closed', 'ERROR: bridge session closed');
+  killWorker(sess, why);
+}
+
+function killWorker(sess, why) {
+  // 全量重置：锚点全清，下一个 worker 会收到完整 replay。
+  // resumeSid 也一起清掉 —— 否则 replay 会叠在 CLI 自带的旧历史上，上下文成倍重复。
+  sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = '';
+  killWorkerKeepHistory(sess, why);
+}
+
+// 只杀进程、保留历史锚点：换思考档位时用，接着用 --resume 挂回同一个 CLI 会话
+function killWorkerKeepHistory(sess, why) {
+  const w = sess.worker;
+  sess.worker = null;
+  // worker 一走，它那条在等的 MCP tool 调用就永远不会被回灌了，必须就地结掉
+  dropPending(sess, 'worker killed: ' + why, 'ERROR: worker killed (' + why + ')');
+  if (w) {
+    log('[worker] kill ' + sess.id + ' (' + why + ')');
+    try { w.kill(); } catch (e) {}
+  }
+}
+
+// 思考档位：DSH 侧把 reasoningEfforts 里的「wire 值」原样放进 body.reasoning_effort。
+// 这里把它翻成 CLI 的 --reasoning-effort 取值。none = 彻底关思考（对应 declared 的 off）。
+const EFFORT_ALIAS = { off: 'none', disabled: 'none', none: 'none', minimal: 'low' };
+const CLI_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function normalizeEffort(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const s = String(v).trim().toLowerCase();
+  if (!s) return null;
+  const lvl = EFFORT_ALIAS[s] || s;
+  if (!CLI_EFFORTS.includes(lvl)) { log('[effort] unknown value "' + s + '" -> default'); return null; }
+  return lvl;
+}
+
+// 上游不一定接受某个档位：2026-12-06 实测 MiniMax-M4 带 --reasoning-effort none 时，
+// 上游直接回 400 inference.remoteChat.stream failed（486ms，一个字都没出）；
+// 同一个模型不带这个参数就正常。DeepSeek-Flash 则接受 none。
+// 所以档位是「按模型」的能力，不能当全局常量用：
+//   1) 学到一次这个模型不吃这个档，就记进 effort-blocked.json，之后遇到直接不发（退回模型默认档）；
+//   2) 这里还预置了一条已知事实，避免重启后第一次请求又撞一次 400。
+const EFFORT_BLOCKED_FILE = path.join(DIR, 'data', 'effort-blocked.json');
+const EFFORT_BLOCKED_DEFAULT = { 'MiniMax-M4': ['none'] };   // 实测：400
+let effortBlocked = (() => {
+  let disk = {};
+  try { disk = JSON.parse(fs.readFileSync(EFFORT_BLOCKED_FILE, 'utf8')) || {}; } catch (e) {}
+  const out = {};
+  for (const k of Object.keys(EFFORT_BLOCKED_DEFAULT)) out[k] = EFFORT_BLOCKED_DEFAULT[k].slice();
+  for (const k of Object.keys(disk)) {
+    if (!Array.isArray(disk[k])) continue;
+    const cur = out[k] || (out[k] = []);
+    for (const e of disk[k]) if (cur.indexOf(e) < 0) cur.push(e);
+  }
+  return out;
+})();
+function isEffortBlocked(model, effort) {
+  if (!effort) return false;
+  const a = effortBlocked[String(model || 'Auto')];
+  return !!(a && a.indexOf(effort) >= 0);
+}
+function blockEffort(model, effort) {
+  if (!effort) return false;
+  const k = String(model || 'Auto');
+  const a = effortBlocked[k] || (effortBlocked[k] = []);
+  if (a.indexOf(effort) >= 0) return false;
+  a.push(effort);
+  try { fs.mkdirSync(path.dirname(EFFORT_BLOCKED_FILE), { recursive: true }); fs.writeFileSync(EFFORT_BLOCKED_FILE, JSON.stringify(effortBlocked, null, 1), 'utf8'); } catch (e) {}
+  log('[effort] ' + k + ' 不接受 "' + effort + '" -> 之后不再下发该档');
+  return true;
+}
+
+// -p 模式没有运行期 set_model 通道（control_request 在那里没有 handler，实测无响应），
+// 所以换档只能换进程：杀掉当前 worker，再用 --resume <cliSid> --reasoning-effort <lvl> 起一个新的。
+// 历史在 CLI 那边，sigs/sysHash/replayDone 都保留 -> 下一轮仍走 fast path，不重放上下文。
+function switchEffort(sess, effort) {
+  // 这个模型不吃这个档就看可不发：发出去只会换来上游 400（MiniMax-M4 + none 已实测）
+  if (effort && isEffortBlocked(sess.qoderModel, effort)) {
+    log('[effort] ' + sess.id + ' ' + sess.qoderModel + ' 不收档位 "' + effort + '" -> 按模型默认档跑');
+    effort = null;
+  }
+  if (sess.effort === effort) return false;
+  const prev = sess.effort;
+  sess.effort = effort;
+  const had = !!sess.worker;
+  if (had && sess.turn) {
+    // 正在出字时不要当场杀 worker，否则这一轮的输出会被截断。收尾后再换（见 settleTurn）。
+    sess.effortDeferred = true;
+    log('[effort] ' + sess.id + ' ' + (prev || 'default') + ' -> ' + (effort || 'default') + ' (deferred: turn in flight)');
+    return true;
+  }
+  if (had) {
+    killWorkerKeepHistory(sess, 'effort ' + (effort || 'default'));
+    if (!sess.resumeSid) { sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; }
+  }
+  log('[effort] ' + sess.id + ' ' + (prev || 'default') + ' -> ' + (effort || 'default')
+    + (sess.resumeSid ? ' (resume ' + sess.resumeSid.slice(0, 8) + ')' : ' (fresh)'));
+  return true;
+}
+
+// ---------- 互斥 + 单轮 promise（L3） ----------
+
+function acquire(sess, label) {
+  if (!sess.busy) { sess.busy = true; return Promise.resolve(true); }
+  if (sess.queue.length >= QUEUE_MAX) return Promise.resolve(false);
+  log('[queue] ' + sess.id + ' wait depth=' + (sess.queue.length + 1) + ' ' + label);
+  return new Promise(res => sess.queue.push(res));
+}
+
+function release(sess) {
+  if (sess.turn) return;              // 还有人在等这一轮的结果，先不放
+  if (!sess.busy && !sess.queue.length) return;
+  const next = sess.queue.shift();
+  if (next) { sess.busy = true; next(true); }
+  else sess.busy = false;
+}
+
+function beginTurn(sess) {
+  if (sess.turn) settleTurn(sess, { text: 'ERROR: qoder turn superseded' }, 'superseded');
+  return new Promise(resolve => {
+    const t = { text: '', thinking: '', resolve, startedAt: Date.now(), done: false };
+    t.timer = setTimeout(() => {
+      if (sess.turn !== t) return;
+      log('[watchdog] ' + sess.id + ' turn exceeded ' + WATCHDOG_MS + 'ms');
+      killWorker(sess, 'watchdog');
+      settleTurn(sess, { text: 'ERROR: qoder turn watchdog ' + Math.round(WATCHDOG_MS / 1000) + 's', timeout: true }, 'watchdog');
+    }, WATCHDOG_MS);
+    sess.turn = t;
+    // 故意不再「消费上一轮遗留的结果」：那等于把旧问题的答案回给新问题，
+    // 是最隐蔽的输入输出错位。幽灵结果统一丢弃（见 onEvent）。
+  });
+}
+
+function settleTurn(sess, payload, tag) {
+  const t = sess.turn;
+  sess.turn = null;
+  sess.stash = null;
+  if (t) {
+    if (t.timer) clearTimeout(t.timer);
+    t.done = true;
+    sess.lastUsed = Date.now();
+    if (!payload.aborted && !payload.timeout) sess.turns += 1;
+    try { t.resolve(payload); } catch (e) {}
+  }
+  release(sess);
+  if (tag) log('[turn] end ' + sess.id + ' ' + tag);
+  if (sess.effortDeferred) {
+    sess.effortDeferred = false;
+    killWorkerKeepHistory(sess, 'effort deferred -> ' + (sess.effort || 'default'));
+    if (!sess.resumeSid) { sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; }
+    log('[effort] ' + sess.id + ' applied after turn: ' + (sess.effort || 'default'));
+  }
+}
+
+// ---------- pending 工具调用清理 ----------
+
+function clearPendingTimer(p) {
+  if (p && p.timer) { clearTimeout(p.timer); p.timer = null; }
+}
+
+// 结掉一条挂在桥里的 MCP 工具调用，并给 CLI 一个明确的错误结果（否则它会一直等这条 HTTP）。
+// 不清掉的后果：sess.pendingCall 常驻 → 后续 tool_call 全被 busy 拒 → 会话假死。
+function dropPending(sess, why, text) {
+  const p = sess.pendingCall;
+  if (!p) return null;
+  sess.pendingCall = null;
+  clearPendingTimer(p);
+  if (p.callId) callIndex.delete(p.callId);
+  log('[tool_call] ' + sess.id + ' drop pending ' + p.name + ' (' + why + ', age=' + Math.round((Date.now() - (p.startedAt || Date.now())) / 1000) + 's)');
+  try {
+    if (!p.rpcRes.writableEnded) {
+      p.rpcRes.writeHead(200, { 'Content-Type': 'application/json' });
+      p.rpcRes.end(JSON.stringify({ jsonrpc: '2.0', id: p.rpcId, result: { content: [{ type: 'text', text: text || ('ERROR: tool call aborted (' + why + ')') }], isError: true } }));
+    }
+  } catch (e) {}
+  return p;
+}
+
+// ---------- worker ----------
+
+function spawnWorker(sess) {
+  // 每个 worker 一份 mcp-config，里面钉死自己的会话 id：
+  // 这样 tool_call 回来时能按归属路由，而不是「谁在等着就给谁」。
+  const cfgPath = path.join(DIR, 'mcp-config.' + sess.id + '.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    mcpServers: { bridge: { command: NODE, args: [path.join(DIR, 'mcp-bridge.cjs')], env: { BRIDGE_INTERNAL_PORT: String(PORT), BRIDGE_WORKER_ID: sess.id } } }
+  }, null, 2), 'utf8');
   const toolNames = dshTools.map(t => 'mcp__bridge__' + t.name);
-  const args = [MJS, '-p', '--output-format', 'stream-json', '--input-format', 'stream-json',
-    '-m', qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(maxTokens || 32000),
+  const args = [MJS, '-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--include-partial-messages',
+    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 64000),
+    '--context-window', String(sess.contextWindow || 200000),
     '--mcp-config', cfgPath, '--permission-mode', 'bypass_permissions',
     '--tools', ...(toolNames.length ? toolNames : [''])];
-  log('[worker] spawn model=' + qoderModel + ' cwd=' + cwd + ' tools=' + toolNames.length);
-  const w = spawn(CLI, args, { env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }), stdio: ['pipe', 'pipe', 'pipe'], cwd });
-  worker = w; workerKey = key; workerBuf = ''; turnAccum = ''; workerSigs = [];
-  w.stderr.on('data', d => log('[worker:err] ' + d.toString().trim().slice(0, 300)));
+  // 换档重开：--resume 挂回 CLI 自己维护的同一段对话（历史不用重放），并带上新档位
+  if (sess.resumeSid) args.push('--resume', sess.resumeSid);
+  if (sess.effort && !isEffortBlocked(sess.qoderModel, sess.effort)) args.push('--reasoning-effort', sess.effort);
+  log('[worker] spawn ' + sess.id + ' model=' + sess.qoderModel + ' effort=' + (sess.effort || 'default')
+    + (sess.resumeSid ? ' resume=' + sess.resumeSid.slice(0, 8) : '')
+    + ' cwd=' + sess.cwd + ' tools=' + toolNames.length);
+  const w = spawn(CLI, args, {
+    env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1', BRIDGE_WORKER_ID: sess.id }),
+    stdio: ['pipe', 'pipe', 'pipe'], cwd: sess.cwd
+  });
+  sess.worker = w;
+  sess.buf = ''; sess.drifted = false;
+  // 用 --resume 挂回 CLI 自带历史时，DSH 侧的历史锚点必须一并保留：
+  // 清掉会让下一轮判定「不匹配」→ 全量重放，叠在 CLI 自带历史上，上下文成倍重复。
+  if (!sess.resumeSid) { sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; }
+
+  w.stderr.on('data', d => log('[worker:err] ' + sess.id + ' ' + d.toString().trim().slice(0, 300)));
+  w.stdin.on('error', e => log('[worker] stdin error ' + sess.id + ': ' + e.message));
+  w.on('error', e => log('[worker] spawn error ' + sess.id + ': ' + e.message));
   w.on('exit', c => {
-    const isCurrent = (worker === w);
-    log('[worker] exit ' + c + (isCurrent ? ' (current)' : ' (stale, ignored)'));
-    if (!isCurrent) return;
-    worker = null; workerKey = ''; lastSysHash = '';
-    if (pendingCall) { try { pendingCall.rpcRes.writeHead(200, { 'Content-Type': 'application/json' }); pendingCall.rpcRes.end(JSON.stringify({ jsonrpc: '2.0', id: pendingCall.rpcId, result: { content: [{ type: 'text', text: 'ERROR: bridge worker exited' }], isError: true } })); } catch (e) {} pendingCall = null; }
-    const r = turnResolver; turnResolver = null;
-    if (r) r({ text: 'ERROR: qoder worker exited (code ' + c + ')' });
+    log('[worker] exit ' + sess.id + ' code=' + c);
+    if (sess.worker !== w) return;      // 已被 kill/换代的旧 worker，忽略
+    sess.worker = null;
+    sess.sigs = []; sess.sysHash = ''; sess.replayDone = false;
+    dropPending(sess, 'worker exited', 'ERROR: bridge worker exited');
+    // 必须把等结果的人放出来，否则它会静默挂到看门狗（甚至到 DSH 300s）
+    if (sess.turn) settleTurn(sess, { text: 'ERROR: qoder worker exited (code ' + c + ')' }, 'worker-exit');
+    else release(sess);
   });
   w.stdout.on('data', d => {
-    workerBuf += d.toString();
+    sess.buf += d.toString();
     let i;
-    while ((i = workerBuf.indexOf('\n')) >= 0) {
-      const line = workerBuf.slice(0, i).trim();
-      workerBuf = workerBuf.slice(i + 1);
+    while ((i = sess.buf.indexOf('\n')) >= 0) {
+      const line = sess.buf.slice(0, i).trim();
+      sess.buf = sess.buf.slice(i + 1);
       if (!line) continue;
       let o; try { o = JSON.parse(line); } catch (e) { continue; }
-      onEvent(o);
+      onEvent(sess, o);
     }
   });
   return w;
 }
 
-function onEvent(o) {
-  if (o.type === 'assistant' && o.message && Array.isArray(o.message.content)) {
-    for (const b of o.message.content) {
-      if (b.type === 'text' && b.text) turnAccum += b.text;
-      if (b.type === 'thinking' && b.thinking) turnThinking += (turnThinking ? '\n' : '') + b.thinking;
+function ensureWorker(sess) {
+  if (sess.worker && !sess.worker.killed && sess.worker.exitCode === null) return sess.worker;
+  return spawnWorker(sess);
+}
+
+function onEvent(sess, o) {
+  // CLI 每轮都会先发 system/init，带着它自己的会话 id —— 换档重开时要靠它 --resume 接回同一段对话
+  if (o.type === 'system' && o.subtype === 'init') {
+    if (o.session_id) { sess.cliSid = String(o.session_id); sess.resumeSid = sess.cliSid; }
+    log('[init] ' + sess.id + ' cli=' + String(o.session_id || '').slice(0, 8) + ' model=' + (o.model || '?'));
+    return;
+  }
+  const t = sess.turn;
+  // 真增量：CLI 开了 --include-partial-messages 后会逐块吐 content_block_delta。
+  // 一旦收到 delta 就只认 delta 的累计（assistant 整段消息会被跳过，避免重复计）。
+  if (o.type === 'stream_event' && o.event) {
+    const ev = o.event;
+    if (t && ev.type === 'content_block_delta' && ev.delta) {
+      const d = ev.delta;
+      if (d.type === 'thinking_delta' && d.thinking) { t.thinking += d.thinking; t.partial = true; streamDelta(sess, 'thinking'); }
+      else if (d.type === 'text_delta' && d.text) { t.text += d.text; t.partial = true; streamDelta(sess, 'text'); }
     }
     return;
   }
+  if (o.type === 'assistant' && o.message && Array.isArray(o.message.content)) {
+    if (!t) return;
+    if (t.partial) return;
+    for (const b of o.message.content) {
+      if (b.type === 'text' && b.text) t.text += b.text;
+      if (b.type === 'thinking' && b.thinking) t.thinking += (t.thinking ? '\n' : '') + b.thinking;
+    }
+    streamDelta(sess, 'thinking');
+    streamDelta(sess, 'text');
+    return;
+  }
   if (o.type === 'result') {
-    const text = (typeof o.result === 'string' && o.result) ? o.result : turnAccum;
     const credits = Number(o.total_credits) || 0;
+    const durMs = Number(o.duration_ms || o.duration_api_ms || 0) || 0;
     const ctxRatio = Number(o.context_usage_ratio != null ? o.context_usage_ratio : (o.usage && o.usage.context_usage_ratio));
     if (isFinite(ctxRatio)) lastContextRatio = ctxRatio;
     if (credits > 0 && !o.is_error) recordCredits({ at: Date.now(), credits, model: currentModel || 'unknown', contextRatio: isFinite(ctxRatio) ? ctxRatio : null });
-    log('[result] turns=' + o.num_turns + ' credits=' + o.total_credits + ' model=' + (o.modelUsage ? Object.keys(o.modelUsage).join(',') : '?'));
-    const r = turnResolver; turnResolver = null;
-    const th = turnThinking;
-    turnAccum = ''; turnThinking = '';
-    if (r) r({ text: text || '', thinking: th });
+    log('[result] ' + sess.id + ' turns=' + o.num_turns + ' credits=' + o.total_credits + ' model=' + (o.modelUsage ? Object.keys(o.modelUsage).join(',') : '?'));
+    // 失败时 CLI 会把错误串塞进 result（subtype=error_during_execution / is_error=true）。
+    // 以前原样当正文发回去，DSH 那边就成了一段"模型回答：inference.remoteChat.stream failed (400)…"，
+    // 既看不出是错误，也没法重试。这里改成结构化 error 交给上层走 fail()。
+    const isErr = o.is_error === true || (typeof o.subtype === 'string' && o.subtype !== 'success');
+    const errMsg = (Array.isArray(o.errors) && o.errors.filter(Boolean)[0]) || o.error_message
+      || (typeof o.result === 'string' ? o.result : '') || 'unknown upstream error';
+    // CLI 有时会先把错误串当成 assistant 正文吐出来（实测 MiniMax-M3.1-Flash + none）：
+    // 这种"正文"是假的，不能当答案，也不能当 partial output 保住。
+    const rawText = String((t && t.text) || '').trim();
+    const tainted = !rawText || rawText === String(o.result || '').trim()
+      || /remoteChat\.stream|Error in upstream response/i.test(rawText);
+    if (isErr && tainted) {
+      log('[result] ' + sess.id + ' ERROR code=' + (o.error_code || '?') + ' ' + String(errMsg).slice(0, 200).replace(/\n/g, ' '));
+      const payload = { text: '', thinking: t ? t.thinking : '', error: { code: String(o.error_code || ''), message: String(errMsg).slice(0, 400) } };
+      if (t) settleTurn(sess, payload, 'error');
+      else { log('[ghost] ' + sess.id + ' error result with no waiter -> dropped'); if (sess.drifted) killWorker(sess, 'ghost error result'); }
+      return;
+    }
+    if (isErr) log('[result] ' + sess.id + ' partial output kept despite error: ' + String(errMsg).slice(0, 120));
+    const payload = {
+      text: (typeof o.result === 'string' && o.result && !isErr) ? o.result : (t ? t.text : ''),
+      thinking: t ? t.thinking : '',
+      usage: usageOf(sess, t, isFinite(ctxRatio) ? ctxRatio : null, credits, durMs)
+    };
+    if (t) settleTurn(sess, payload, 'result');
+    else {
+      // 没有人在等这一轮：说明 CLI 还在跑我们已经放弃的那一轮（superseded/被顶掉）。
+      // 这时把结果塞给下一个请求就是错位，只能丢掉；会话已经漂移就换 worker 重放真实历史。
+      log('[ghost] ' + sess.id + ' result with no waiter -> dropped');
+      if (sess.drifted) killWorker(sess, 'ghost result');
+    }
   }
 }
 
-function sendPrompt(text) {
-  turnAccum = ''; turnThinking = '';
-  worker.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n');
-  log('[prompt] ' + text.slice(0, 100).replace(/\n/g, ' '));
+function sendPrompt(sess, text, images) {
+  const content = [{ type: 'text', text }];
+  if (Array.isArray(images)) {
+    for (const im of images) {
+      content.push({ type: 'image', source: im.url ? { type: 'url', url: im.url } : { type: 'base64', media_type: im.media_type, data: im.data } });
+    }
+  }
+  try {
+    sess.worker.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+  } catch (e) {
+    log('[worker] stdin write failed ' + sess.id + ': ' + e.message);
+  }
+  log('[prompt] ' + sess.id + ' ' + text.slice(0, 100).replace(/\n/g, ' ') + (images && images.length ? ' imgs=' + images.length : ''));
 }
-
-function waitTurn() { return new Promise(r => { turnResolver = r; }); }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -450,30 +919,124 @@ function readBody(req) {
 
 const now = () => Math.floor(Date.now() / 1000);
 
-function emit(res, id, model, out, stream) {
-  if (!stream) {
-    const msg = out.toolCalls
-      ? { role: 'assistant', content: null, tool_calls: out.toolCalls }
-      : { role: 'assistant', content: out.text || '' };
-    if (out.thinking) msg.reasoning_content = out.thinking;
-    const s = JSON.stringify({ id, object: 'chat.completion', created: now(), model, choices: [{ index: 0, message: msg, finish_reason: out.toolCalls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
-    return res.end(s);
-  }
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-  const chunk = (delta, finish) => 'data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created: now(), model, choices: [{ index: 0, delta, finish_reason: finish || null }] }) + '\n\n';
-  res.write(chunk({ role: 'assistant', content: '' }));
-  if (out.thinking) res.write(chunk({ reasoning_content: out.thinking }));
+// ---------- 输出（含心跳，P0-1） ----------
+
+function sseStart(res, ctx) {
+  if (ctx.started) return;
+  ctx.started = true;
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  // 立刻吐一个空 delta：既让客户端马上拿到响应头（SSE 不会"静默"），
+  // 也把 idle 计时刷新一次，不用等到第一个 ping 才有字节。
+  try { res.write(sseChunk(ctx, {})); } catch (e) {}
+  // 等 worker 冷启动(约14s)/排队/长思考时，每 15s 吐一个「空 delta」的合法 chunk。
+  // 客户端（OpenAI SDK 默认 idle 300s）看到 data 事件就会重置计时，
+  // 而且空 delta 对任何 OpenAI 兼容解析器都是 no-op —— 不用赌它认不认 SSE 注释。
+  ctx.ping = setInterval(() => {
+    try { if (!res.writableEnded && !res.destroyed) res.write(sseChunk(ctx, {})); } catch (e) {}
+  }, HEARTBEAT_MS);
+}
+
+function sseStop(ctx) {
+  if (ctx.ping) { clearInterval(ctx.ping); ctx.ping = null; }
+}
+
+function sseChunk(ctx, delta, finish) {
+  return 'data: ' + JSON.stringify({ id: ctx.id, object: 'chat.completion.chunk', created: now(), model: ctx.model, choices: [{ index: 0, delta, finish_reason: finish || null }] }) + '\n\n';
+}
+
+// 增量推流：CLI 每来一段 assistant 消息就立刻转发（thinking 走 reasoning_content，正文走 content）。
+// 只发「累计长度新增的部分」，所以 CLI 无论是增量发还是重复发整段都不会重复。
+function streamDelta(sess, kind) {
+  const L = sess.live;
+  const t = sess.turn;
+  if (!L || !t) return;
+  const res = L.res, ctx = L.ctx;
+  if (!res || !ctx || !ctx.started) return;   // 非流式请求不推流
+  if (res.writableEnded || res.destroyed) return;
+  const acc = kind === 'text' ? t.text : t.thinking;
+  const key = kind === 'text' ? 'sentText' : 'sentThink';
+  const sent = t[key] || 0;
+  if (acc.length <= sent) return;
+  let piece = acc.slice(sent);
+  t[key] = acc.length;
+  try {
+    if (kind === 'text') {
+      for (let i = 0; i < piece.length; i += 800) res.write(sseChunk(ctx, { content: piece.slice(i, i + 800) }));
+      ctx.sentText = (ctx.sentText || 0) + piece.length;
+    } else {
+      res.write(sseChunk(ctx, { reasoning_content: piece }));
+      ctx.sentThink = (ctx.sentThink || 0) + piece.length;
+    }
+    ctx.streamed = true;
+  } catch (e) {}
+}
+
+function emitStream(res, ctx, out) {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(sseChunk(ctx, { role: 'assistant', content: '' }));
+  if (out.thinking && !ctx.sentThink) res.write(sseChunk(ctx, { reasoning_content: out.thinking }));
   if (out.toolCalls) {
-    out.toolCalls.forEach((c, i) => res.write(chunk({ tool_calls: [{ index: i, id: c.id, type: 'function', function: { name: c.function.name, arguments: c.function.arguments } }] })));
-    res.write(chunk({}, 'tool_calls'));
+    out.toolCalls.forEach((c, i) => res.write(sseChunk(ctx, { tool_calls: [{ index: i, id: c.id, type: 'function', function: { name: c.function.name, arguments: c.function.arguments } }] })));
+    res.write(sseChunk(ctx, {}, 'tool_calls'));
   } else {
     const text = out.text || '';
-    for (let i = 0; i < text.length; i += 800) res.write(chunk({ content: text.slice(i, i + 800) }));
-    res.write(chunk({}, 'stop'));
+    // 已经增量推过正文就不要再整段重发（否则客户端拿到两遍）
+    if (!ctx.sentText) for (let i = 0; i < text.length; i += 800) res.write(sseChunk(ctx, { content: text.slice(i, i + 800) }));
+    res.write(sseChunk(ctx, {}, 'stop'));
+  }
+  // OpenAI 规范：只有 stream_options.include_usage=true 才发这个「choices 为空」的收尾块。
+  if (ctx.wantUsage && out.usage) {
+    res.write('data: ' + JSON.stringify({ id: ctx.id, object: 'chat.completion.chunk', created: now(), model: ctx.model, choices: [], usage: out.usage }) + '\n\n');
   }
   res.write('data: [DONE]\n\n');
   res.end();
+}
+
+function emitJson(res, ctx, out) {
+  const msg = out.toolCalls
+    ? { role: 'assistant', content: null, tool_calls: out.toolCalls }
+    : { role: 'assistant', content: out.text || '' };
+  if (out.thinking) msg.reasoning_content = out.thinking;
+  const s = JSON.stringify({ id: ctx.id, object: 'chat.completion', created: now(), model: ctx.model, choices: [{ index: 0, message: msg, finish_reason: out.toolCalls ? 'tool_calls' : 'stop' }], usage: out.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
+  res.end(s);
+}
+
+function fail(res, ctx, code, msg) {
+  sseStop(ctx);
+  if (res.writableEnded || res.destroyed) return;
+  if (ctx.started) {
+    res.write('data: ' + JSON.stringify({ error: { message: msg, type: 'bridge_error' } }) + '\n\n');
+    res.write('data: [DONE]\n\n');
+    return res.end();
+  }
+  const s = JSON.stringify({ error: { message: msg, type: 'bridge_error' } });
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(s) });
+  res.end(s);
+}
+
+// usage 回传：桥拿不到上游的精确 token 数（CLI 只给 context_usage_ratio / credits / 时长），
+// prompt 用「窗口 × 占比」估，completion 用字符数估（中英混排约 3 字符/token）。
+// 只用于客户端显示与成本估算，不参与任何计费判断。
+function usageOf(sess, turn, ratio, credits, durMs) {
+  const cw = (sess && sess.contextWindow) || 200000;
+  const prompt = ratio != null && ratio > 0 ? Math.round(cw * Math.min(ratio, 1)) : 0;
+  const chars = turn ? (String(turn.text || '').length + String(turn.thinking || '').length) : 0;
+  const completion = chars > 0 ? Math.max(1, Math.round(chars / 3)) : 0;
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    credits: credits || 0,
+    context_usage_ratio: ratio == null ? null : ratio,
+    duration_ms: durMs || 0
+  };
+}
+
+function finish(res, ctx, out) {
+  sseStop(ctx);
+  if (res.writableEnded || res.destroyed) return;
+  return ctx.started ? emitStream(res, ctx, out) : emitJson(res, ctx, out);
 }
 
 function sendJson(res, code, obj) {
@@ -482,15 +1045,262 @@ function sendJson(res, code, obj) {
   res.end(s);
 }
 
+// ---------- 对话主流程 ----------
+
+async function handleChat(req, res, body) {
+  const model = body.model || 'qoder-auto';
+  const qoderModel = MODEL_MAP[model] || 'Auto';
+  const effort = normalizeEffort(body.reasoning_effort != null ? body.reasoning_effort : body.reasoningEffort);
+  currentModel = model;
+  const ctx = { id: 'chatcmpl-' + (++reqSeq), model, started: false, ping: null, wantUsage: !!(body.stream_options && body.stream_options.include_usage) };
+
+  if (Array.isArray(body.tools) && body.tools.length) {
+    const incoming = body.tools.filter(t => t && t.function).map(t => t.function);
+    const a = incoming.map(t => t.name).join(','), b = dshTools.map(t => t.name).join(',');
+    if (a !== b) { log('[tools] changed -> ' + a); dshTools = incoming; }
+  }
+
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const sigs = msgs.map(sigOf);
+  const stream = !!body.stream;
+  const tailRoles = msgs.slice(-4).map(m => (m && m.role) || '?').join('>');
+  log('[req] msgs=' + msgs.length + ' tail=' + tailRoles + (stream ? ' stream' : ''));
+
+  // ---- 工具结果回灌 ----
+  // DSH 会在工具结果后面追加「注入型 user 消息」（billion-context 的压缩 nudge、system-reminder 等），
+  // 于是请求尾部长成 assistant(tool_calls) > tool > user。只认「最后一条是 tool」会把这种请求
+  // 误判成新对话重放：CLI 侧那个 MCP 调用永远等不到回灌 → 空等 → 240s 看门狗。
+  // 所以放宽成：最后 4 条里能找到一个 tool，且它后面只跟 user 消息（最多 3 条），就算回灌。
+  let toolIdx = -1;
+  for (let i = msgs.length - 1; i >= 0 && i >= msgs.length - TAIL_SCAN; i--) {
+    if (msgs[i] && msgs[i].role === 'tool') { toolIdx = i; break; }
+  }
+  const trailingMsgs = toolIdx >= 0 ? msgs.slice(toolIdx + 1) : [];
+  const toolMsg = (toolIdx >= 0 && trailingMsgs.every(m => m && m.role === 'user')) ? msgs[toolIdx] : null;
+
+  if (!toolMsg) {
+    const last = msgs.length ? msgs[msgs.length - 1] : null;
+    if (last && last.role !== 'tool' && [...sessions.values()].some(s2 => s2.pendingCall)) {
+      try {
+        fs.writeFileSync(path.join(LOGDIR, 'last-weird-req.json'), JSON.stringify({
+          at: new Date().toISOString(), roles: msgs.map(m => (m && m.role) || '?'), tail: msgs.slice(-2)
+        }, null, 1), 'utf8');
+        log('[req] WARN tool call pending but tail has no usable tool result -> dumped logs/last-weird-req.json');
+      } catch (e) {}
+    }
+  }
+
+  if (toolMsg) {
+    const callId = String(toolMsg.tool_call_id || '');
+    let sess = (callId && callIndex.get(callId)) || null;
+    if (!sess) { for (const s of sessions.values()) { if (s.pendingCall && s.pendingCall.callId === callId) { sess = s; break; } } }
+    if (!sess) {
+      const pend = [...sessions.values()].filter(s2 => s2.pendingCall);
+      if (pend.length === 1) {
+        // 有些客户端不回 tool_call_id（或改了），退化到「全局只有一个 pending 就给它」
+        sess = pend[0]; log('[tool_result] callId mismatch, falling back to sole pending ' + sess.id);
+      } else if (pend.length > 1) {
+        log('[tool_result] orphan callId=' + callId + ' pending=' + pend.length);
+        return fail(res, ctx, 409, 'bridge: no pending tool call for id ' + callId);
+      } else {
+        // 没有任何 pending：典型是桥重启 / worker 被回收后客户端把历史 tool 消息又带了一遍（旧 id）。
+        // 这不是错误，按历史继续对话即可——绝不能 409 把整个会话打死。
+        log('[tool_result] historical callId=' + callId + ' -> treated as history');
+      }
+    }
+    // 认到了会话但那条 pending 已经被别处结掉（superseded / worker 换代）：
+    // 这时不能再 beginTurn（没送 prompt 进去，只能干等到看门狗），按历史放行。
+    if (sess && !sess.pendingCall) {
+      log('[tool_result] ' + sess.id + ' no pending anymore -> treated as history');
+      sess = null;
+    }
+    if (sess) {
+      let content = textOf(toolMsg.content);
+      // 工具结果之后还有注入型 user 消息时，不能丢：把它接在工具结果后面一起交给 CLI，
+      // 否则 DSH 这一轮的新指令（压缩 nudge 等）会被静默吃掉。
+      const extra = trailingMsgs.map(m => textOf(m.content)).filter(c => c && c.trim()).join('\n\n');
+      if (extra) {
+        content += '\n\n[工具调用之后追加的消息，请一并处理]\n' + extra;
+        log('[tool_result] ' + sess.id + ' merged ' + trailingMsgs.length + ' trailing user msg(s)');
+      }
+      const p = sess.pendingCall;
+      sess.pendingCall = null;
+      clearPendingTimer(p);
+      if (callId) callIndex.delete(callId);
+      log('[tool_result] ' + sess.id + ' ' + (p ? p.name : '?') + ' len=' + content.length);
+      if (p) {
+        try {
+          p.rpcRes.writeHead(200, { 'Content-Type': 'application/json' });
+          p.rpcRes.end(JSON.stringify({ jsonrpc: '2.0', id: p.rpcId, result: { content: [{ type: 'text', text: content.slice(0, 100000) }] } }));
+        } catch (e) {}
+      }
+      if (stream) sseStart(res, ctx);
+      const ok = await acquire(sess, 'tool-result');
+      if (!ok) return fail(res, ctx, 429, 'bridge busy: too many queued requests');
+      sess.sigs = sigs; sess.lastUsed = Date.now();
+      sess.live = { res, ctx };
+      res.on('close', () => { if (!res.writableEnded) settleTurn(sess, { text: '', aborted: true }, 'client-abort'); });
+      const r = await beginTurn(sess);
+      if (sess.live && sess.live.ctx === ctx) sess.live = null;
+      if (r.aborted) { sseStop(ctx); return; }
+      if (r.timeout) return fail(res, ctx, 504, r.text);
+      if (r.error) return fail(res, ctx, 502, 'qoder upstream error' + (r.error.code ? ' ' + r.error.code : '') + ': ' + r.error.message);
+      return finish(res, ctx, r);
+    }
+  }
+
+  // ---- 普通对话 ----
+  const allText = msgs.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).join('\n');
+  const cwdMatch = allText.match(/Current working directory:\s*"([^"]+)"/);
+  const cwd = (cwdMatch && cwdMatch[1]) || DIR;
+  const sys = msgs.filter(m => m && m.role === 'system').map(m => textOf(m.content)).join('\n').trim();
+  const toolNames = dshTools.map(t => t.name).join(',');
+  const maxTokens = Number(body.max_tokens) > 0 ? Number(body.max_tokens) : 64000;
+
+  // 从尾部往前找「真正的用户消息」：跳过 Time sampled / 记忆注入 / system-reminder 这类
+  // 注入型 user 消息。它们被当成当前请求送进去，模型就会回上一轮的内容（输入输出错位）。
+  let lastUserIdx = -1, realUserIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (!msgs[i] || msgs[i].role !== 'user') continue;
+    if (lastUserIdx < 0) lastUserIdx = i;
+    if (!isAnnotation(textOf(msgs[i].content))) { realUserIdx = i; break; }
+  }
+  const curIdx = realUserIdx >= 0 ? realUserIdx : lastUserIdx;
+  const userText = curIdx >= 0 ? textOnly(msgs[curIdx].content) : '';
+  const rawImgs = curIdx >= 0 ? imagePartsOf(msgs[curIdx].content) : [];
+  // 尾巴上的注入型消息不能丢：作为附注跟在问题后面（它们含时区/时间、可能相关的记忆）
+  const notes = curIdx >= 0
+    ? msgs.slice(curIdx + 1).filter(m => m && m.role === 'user').map(m => textOnly(m.content)).filter(t => t && t.trim()).join('\n\n')
+    : '';
+  const userBlock = userText + (notes ? '\n\n[附注（元信息，不是新的请求）]\n' + notes : '');
+  if (notes) log('[align] ' + 'attached ' + (msgs.slice(curIdx + 1).filter(m => m && m.role === 'user').length) + ' annotation msg(s) to user request');
+  const prior = curIdx > 0 ? msgs.slice(0, curIdx) : [];
+
+  // 会话键：工作区 + 模型 + 工具集 + 首条 user 消息。
+  // 首条 user 消息能区分主会话和各个子代理（子代理有自己的任务描述），
+  // 又不含时间戳之类的易变因素，不会每轮换一个 worker（换一次冷启动 14s）。
+  const firstUser = (() => { for (const m of msgs) if (m && m.role === 'user') return sigOf(m); return ''; })();
+  // baseKey 去掉易变的「首条 user 指纹」，专门给 rebind 用：压缩改写头部后仍能认出同一个会话。
+  const baseKey = [cwd, qoderModel, toolNames, String(maxTokens)].join('\u0001');
+  const key = baseKey + '\u0001' + firstUser;
+
+  if (stream) sseStart(res, ctx);
+
+  let sess = sessions.get(key);
+  if (!sess) sess = tryRebind(key, sigs, baseKey);
+  if (!sess) { evictIfNeeded(); sess = createSession(key, { cwd, qoderModel, maxTokens, baseKey, contextWindow: contextWindowFor(qoderModel) }); }
+  const ok = await acquire(sess, 'chat');
+  if (!ok) return fail(res, ctx, 429, 'bridge busy: ' + QUEUE_MAX + ' requests already queued for this conversation');
+  sess.lastUsed = Date.now();
+  switchEffort(sess, effort);
+
+  res.on('close', () => {
+    if (res.writableEnded) return;
+    log('[abort] ' + sess.id + ' client closed');
+    if (sess.turn) settleTurn(sess, { text: '', aborted: true }, 'client-abort');
+    else release(sess);
+  });
+
+  const imgs = rawImgs.length ? await materializeImages(rawImgs) : [];
+  if (rawImgs.length) log('[img] ' + sess.id + ' in=' + rawImgs.length + ' usable=' + imgs.length + ' ctx=' + contextWindowFor(qoderModel) + ' maxOut=' + maxTokens);
+
+  try {
+    let r = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      ensureWorker(sess);
+      const aligned = sess.sigs.length > 0 && isPrefix(sess.sigs, sigs);
+      alignStats.lastAt = Date.now();
+      if (!aligned && sess.sigs.length > 0) alignStats.mismatch += 1;
+
+      let sysBlock = '';
+      const sysHash = hash(sys);
+      if (sys && sysHash !== sess.sysHash) {
+        sess.sysHash = sysHash;
+        sysBlock = '[SYSTEM CONTEXT]\n' + sys.slice(0, SYS_CAP) + '\n[/SYSTEM CONTEXT]\n\n';
+        log('[sys] ' + sess.id + ' injected ' + sys.length + ' chars');
+      }
+
+      const replay = !aligned;
+      let base = userBlock;
+      if (replay) {
+        // 重放上限跟会话窗口走：1M 窗口的模型没必要在 200k 字符处截断历史。
+        const replayCap = Math.min(REPLAY_CAP, Math.max(120000, Math.round((sess.contextWindow || 200000) * 1.2)));
+        const tr = transcriptOf(prior, sess.replayDone ? SYNC_CAP : replayCap, sess.replayDone ? 6000 : REPLAY_MSG_CAP);
+        if (tr) {
+          base = HISTORY_HEAD + tr + HISTORY_TAIL + userBlock;
+          if (attempt === 1) alignStats.replay += 1;
+          alignStats.lastKind = 'replay';
+          log('[align] ' + sess.id + ' replay ' + prior.length + ' msgs ' + tr.length + ' chars (attempt ' + attempt + ', full=' + !sess.replayDone + ')');
+        } else {
+          if (attempt === 1) alignStats.plain += 1;
+          alignStats.lastKind = 'plain';
+          log('[align] ' + sess.id + ' no prior msgs, plain prompt (attempt ' + attempt + ')');
+        }
+      } else {
+        if (attempt === 1) alignStats.fast += 1;
+        alignStats.lastKind = 'fast';
+        log('[align] ' + sess.id + ' fast dsh=' + sigs.length + ' seen=' + sess.sigs.length);
+      }
+
+      const prompt = sysBlock + base;
+      if (!prompt.trim()) { release(sess); return finish(res, ctx, { text: '' }); }
+
+      if (sess.pendingCall) {
+        sess.drifted = true;   // CLI 那边这轮已经作废，它的后续输出一律丢弃
+        log('[warn] ' + sess.id + ' new prompt while tool call pending -> flushed as superseded, 否则 CLI 会白等到看门狗');
+        dropPending(sess, 'superseded by newer user message', 'ERROR: tool call superseded by a newer user message');
+      }
+      sess.live = { res, ctx };
+      const turn = beginTurn(sess);
+      sendPrompt(sess, prompt, imgs);
+      sess.sigs = sigs;
+      if (replay) sess.replayDone = true;
+      r = await turn;
+      if (sess.live && sess.live.ctx === ctx) sess.live = null;
+      if (r.aborted) { sseStop(ctx); return; }
+      if (r.timeout) return fail(res, ctx, 504, r.text);
+      if (r.error) {
+        const code = r.error.code || '';
+        if (code === '400' && sess.effort) {
+          // 这个档位被上游拒了（MiniMax-M4 不收 none）：记住，去掉档位重跑一次。
+          const bad = sess.effort;
+          blockEffort(sess.qoderModel, bad);
+          sess.effort = null;
+          log('[retry] ' + sess.id + ' effort "' + bad + '" rejected (400) -> retry without --reasoning-effort');
+          killWorkerKeepHistory(sess, 'effort fallback 400');
+          await new Promise(z => setTimeout(z, 300));
+          continue;
+        }
+        return fail(res, ctx, 502, 'qoder upstream error' + (code ? ' ' + code : '') + ': ' + r.error.message);
+      }
+      if (!/^ERROR: qoder/.test(String(r.text || ''))) break;
+      log('[retry] ' + sess.id + ' attempt ' + attempt + '/3 failed: ' + String(r.text).slice(0, 100));
+      killWorker(sess, 'retry');
+      await new Promise(z => setTimeout(z, 600 * attempt));
+    }
+    return finish(res, ctx, r || { text: '' });
+  } catch (e) {
+    log('[err] ' + sess.id + ' ' + e.message);
+    return fail(res, ctx, 500, String(e.message));
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
 
   if (req.method === 'GET' && (url === '/healthz' || url === '/')) {
-    return sendJson(res, 200, { ok: true, worker: !!worker, workerKey, pending: !!pendingCall, tools: dshTools.length, models: Object.keys(MODEL_MAP).length, align: alignStats });
+    return sendJson(res, 200, {
+      ok: true,
+      sessions: [...sessions.values()].map(s => ({ id: s.id, model: s.qoderModel, busy: !!s.busy, queue: s.queue.length, worker: !!(s.worker && !s.worker.killed), seen: s.sigs.length, turns: s.turns, idleSec: Math.round((Date.now() - s.lastUsed) / 1000) })),
+      pending: [...sessions.values()].filter(s => s.pendingCall).length,
+      tools: dshTools.length,
+      models: Object.keys(MODEL_MAP).length,
+      align: alignStats,
+      caps: { maxSessions: MAX_SESSIONS, queueMax: QUEUE_MAX, watchdogSec: Math.round(WATCHDOG_MS / 1000), heartbeatSec: Math.round(HEARTBEAT_MS / 1000) }
+    });
   }
   if (req.method === 'GET' && (url === '/v1/usage' || url === '/v1/credits' || url === '/usage')) {
     const snap = creditSnapshot();
-    // 额度走官方 daemon；最多等 6 秒，超时就先用上次缓存，不拖住面板。
     const fresh = officialCache && (Date.now() - Number(officialCache.fetchedAt || 0)) < OFFICIAL_TTL;
     if (!fresh) {
       const o = await Promise.race([officialUsage(false), new Promise(r => setTimeout(() => r(null), 6000))]);
@@ -513,118 +1323,84 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url === '/_internal/tool_call') {
     const body = await readBody(req);
     const name = String(body.toolName || '').replace(/^mcp__bridge__/, '');
-    if (pendingCall) {
-      log('[tool_call] busy, rejecting ' + name);
-      return sendJson(res, 200, { jsonrpc: '2.0', id: body.rpcId, result: { content: [{ type: 'text', text: 'ERROR: bridge busy, one tool call at a time' }], isError: true } });
+    const wid = String(body.workerId || '');
+    const sess = wid ? byId.get(wid) : null;
+    if (!sess) {
+      log('[tool_call] orphan worker=' + (wid || 'none') + ' ' + name);
+      return sendJson(res, 200, { jsonrpc: '2.0', id: body.rpcId, result: { content: [{ type: 'text', text: 'ERROR: bridge does not know worker "' + wid + '" (stale session?)' }], isError: true } });
     }
-    const callId = 'call_' + (++reqSeq) + '_' + Math.random().toString(36).slice(2, 8);
-    log('[tool_call] ' + name + ' ' + JSON.stringify(body.arguments).slice(0, 200));
-    pendingCall = { rpcRes: res, rpcId: body.rpcId, callId, name, arguments: body.arguments || {} };
-    const r = turnResolver; turnResolver = null;
-    const calls = [{ id: callId, type: 'function', function: { name, arguments: JSON.stringify(body.arguments || {}) } }];
-    if (r) r({ toolCalls: calls }); else log('[tool_call] NO WAITER');
+    if (sess.pendingCall) {
+      const age = Date.now() - (sess.pendingCall.startedAt || Date.now());
+      if (age >= TOOL_GRACE_MS) {
+        // 宿主侧早就把上一个工具放弃了（工具卡死 / 宿主超时 / 客户端取消），桥还在傻等。
+        // 以前这里一律拒绝 → 新调用永远进不来，会话假死到 CLI 自己 30 分钟 idle timeout。
+        log('[tool_call] ' + sess.id + ' stale pending age=' + Math.round(age / 1000) + 's -> dropped + worker resync');
+        dropPending(sess, 'stale', 'ERROR: tool call expired inside bridge; worker restarted');
+        sess.drifted = true;
+        killWorker(sess, 'stale pending');
+        return sendJson(res, 200, { jsonrpc: '2.0', id: body.rpcId, result: { content: [{ type: 'text', text: 'ERROR: previous tool call expired; the worker was restarted, please retry the tool call' }], isError: true } });
+      }
+      // 短时间内的第二个调用 = 模型并行发工具调用，只回错误让它重试，不动 worker
+      log('[tool_call] ' + sess.id + ' busy, rejecting ' + name + ' (pending ' + Math.round(age / 1000) + 's)');
+      return sendJson(res, 200, { jsonrpc: '2.0', id: body.rpcId, result: { content: [{ type: 'text', text: 'ERROR: bridge busy, one tool call at a time (previous call still in flight); call again after its result' }], isError: true } });
+    }
+    if (!sess.turn) {
+      // CLI 已经在跑一轮我们放弃了的对话（superseded / 客户端断开）：它的历史与 DSH 不同步，
+      // 继续用下去只会错位，直接换 worker，下次请求重放真实历史。
+      log('[tool_call] ' + sess.id + ' no active turn, rejecting ' + name + ' + killing drifted worker');
+      killWorker(sess, 'drifted tool call');
+      return sendJson(res, 200, { jsonrpc: '2.0', id: body.rpcId, result: { content: [{ type: 'text', text: 'ERROR: bridge has no active turn for this worker' }], isError: true } });
+    }
+    const callId = 'call_' + sess.id + '_' + (++reqSeq) + '_' + Math.random().toString(36).slice(2, 6);
+    log('[tool_call] ' + sess.id + ' ' + name + ' ' + JSON.stringify(body.arguments || {}).slice(0, 200));
+    const pend = { rpcRes: res, rpcId: body.rpcId, callId, name, arguments: body.arguments || {}, startedAt: Date.now(), timer: null };
+    sess.pendingCall = pend;
+    callIndex.set(callId, sess);
+    // CLI 取消（MCP notifications/cancelled）或直接断开这条请求时，res 会 close：
+    // 必须顺手清掉 pending，否则这个会话之后所有 tool_call 都会被 busy 拒掉。
+    res.on('close', () => {
+      if (sess.pendingCall !== pend) return;
+      sess.drifted = true;
+      dropPending(sess, 'mcp client closed the call', 'ERROR: tool call cancelled by client');
+    });
+    // 兜底 TTL：CLI 的 MCP 客户端 30 分钟才自己放弃，桥要在那之前把状态清干净
+    pend.timer = setTimeout(() => {
+      if (sess.pendingCall !== pend) return;
+      sess.drifted = true;
+      dropPending(sess, 'ttl ' + Math.round(TOOL_TTL_MS / 1000) + 's', 'ERROR: tool call timed out inside bridge');
+    }, TOOL_TTL_MS);
+    if (pend.timer.unref) pend.timer.unref();
+    settleTurn(sess, { toolCalls: [{ id: callId, type: 'function', function: { name, arguments: JSON.stringify(body.arguments || {}) } }] }, 'tool-call ' + name);
     return;
   }
 
   if (req.method === 'POST' && url === '/v1/chat/completions') {
-    const body = await readBody(req);
-    const model = body.model || 'qoder-auto';
-    const qoderModel = MODEL_MAP[model] || 'Auto';
-    currentModel = model;
-    const stream = !!body.stream;
-    const id = 'chatcmpl-' + (++reqSeq);
-
-    if (Array.isArray(body.tools) && body.tools.length) {
-      const incoming = body.tools.filter(t => t && t.function).map(t => t.function);
-      const a = incoming.map(t => t.name).join(','), b = dshTools.map(t => t.name).join(',');
-      if (a !== b) { log('[tools] changed -> ' + a); dshTools = incoming; }
-    }
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    const allText = msgs.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).join('\n');
-    const cwdMatch = allText.match(/Current working directory:\s*"([^"]+)"/);
-    const cwd = (cwdMatch && cwdMatch[1]) || DIR;
-    const sys = msgs.filter(m => m && m.role === 'system').map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).join('\n').trim();
-
-    try {
-      if (pendingCall) {
-        const lastTool = [...msgs].reverse().find(m => m && m.role === 'tool');
-        const content = lastTool ? (typeof lastTool.content === 'string' ? lastTool.content : JSON.stringify(lastTool.content)) : '';
-        const p = pendingCall; pendingCall = null;
-        log('[tool_result] ' + p.name + ' len=' + content.length);
-        const wait = waitTurn();
-        p.rpcRes.writeHead(200, { 'Content-Type': 'application/json' });
-        p.rpcRes.end(JSON.stringify({ jsonrpc: '2.0', id: p.rpcId, result: { content: [{ type: 'text', text: content.slice(0, 100000) }] } }));
-        workerSigs = msgs.map(sigOf);
-        const r = await wait;
-        return emit(res, id, model, r, stream);
-      }
-
-      const toolNames = dshTools.map(t => t.name).join(',');
-      const maxTokens = Number(body.max_tokens) > 0 ? Number(body.max_tokens) : 32000;
-      const key = cwd + '|' + qoderModel + '|' + toolNames + '|' + maxTokens;
-      startWorker(key, cwd, qoderModel, maxTokens);
-
-      const sigs = msgs.map(sigOf);
-      let lastUserIdx = -1;
-      for (let i = msgs.length - 1; i >= 0; i--) { if (msgs[i] && msgs[i].role === 'user') { lastUserIdx = i; break; } }
-      const lastUser = lastUserIdx >= 0 ? msgs[lastUserIdx] : null;
-      const userText = lastUser ? (typeof lastUser.content === 'string' ? lastUser.content : JSON.stringify(lastUser.content)) : '';
-      const prior = lastUserIdx > 0 ? msgs.slice(0, lastUserIdx) : [];
-      // 对齐判定：DSH 这次给的历史是否以「本 worker 已经见过的那份历史」为前缀
-      const aligned = !!(worker && !worker.killed && workerSigs.length > 0 && isPrefix(workerSigs, sigs));
-      alignStats.lastAt = Date.now();
-      if (!aligned && worker && !worker.killed && workerSigs.length > 0) alignStats.mismatch += 1;
-
-      const sysHash = hash(sys);
-      let sysBlock = '';
-      if (sys && sysHash !== lastSysHash) {
-        lastSysHash = sysHash;
-        sysBlock = '[SYSTEM CONTEXT]\n' + sys.slice(0, 24000) + '\n[/SYSTEM CONTEXT]\n\n';
-        log('[sys] injected ' + sys.length + ' chars');
-      }
-
-      let useReplay = !aligned;
-      let r = null;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        let base = userText;
-        if (useReplay) {
-          const tr = transcriptOf(prior, SYNC_CAP);
-          if (tr) {
-            base = '[HISTORY SYNC]\n以下对话已经在 DeepSeek Harness 侧发生。请把它当作既成上下文（不要复述、不要逐条回应），只回应当前这条用户消息。\n\n'
-              + tr + '\n\n[END HISTORY]\n\n' + userText;
-            if (attempt === 1) alignStats.replay += 1;
-            alignStats.lastKind = 'replay';
-            log('[align] replay ' + prior.length + ' msgs ' + tr.length + ' chars (attempt ' + attempt + ')');
-          } else {
-            if (attempt === 1) alignStats.plain += 1;
-            alignStats.lastKind = 'plain';
-            log('[align] no prior msgs, plain prompt (attempt ' + attempt + ')');
-          }
-        } else {
-          alignStats.fast += 1;
-          alignStats.lastKind = 'fast';
-          log('[align] fast path dsh=' + sigs.length + ' seen=' + workerSigs.length);
-        }
-        const prompt = sysBlock + base;
-        if (!prompt.trim()) return emit(res, id, model, { text: '' }, stream);
-        const wait = waitTurn();
-        sendPrompt(prompt);
-        workerSigs = sigs;
-        r = await wait;
-        if (!/^ERROR: qoder worker exited/.test(String(r.text || ''))) break;
-        log('[retry] worker died, attempt ' + attempt + '/3');
-        killWorker('retry');
-        startWorker(key, cwd, qoderModel, maxTokens);
-        useReplay = true;
-        await new Promise(z => setTimeout(z, 600 * attempt));
-      }
-      return emit(res, id, model, r, stream);
-    } catch (e) {
-      log('[err] ' + e.message);
-      return sendJson(res, 500, { error: { message: String(e.message), type: 'bridge_error' } });
-    }
+    let body;
+    try { body = await readBody(req); } catch (e) { return sendJson(res, 400, { error: { message: 'invalid json body' } }); }
+    return handleChat(req, res, body);
   }
   sendJson(res, 404, { error: { message: 'not found' } });
 });
 
-server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length));
+// 空闲会话回收：不占着 324MB 不放（用户明确在意内存/进程被占满）
+const sweeper = setInterval(() => {
+  const nowMs = Date.now();
+  for (const sess of [...sessions.values()]) {
+    if (sess.busy || sess.queue.length || sess.turn || sess.pendingCall) continue;
+    if (nowMs - sess.lastUsed > SESSION_IDLE_MS) destroySession(sess, 'idle ' + Math.round((nowMs - sess.lastUsed) / 1000) + 's');
+  }
+}, 60 * 1000);
+if (sweeper.unref) sweeper.unref();
+
+process.on('SIGINT', () => { for (const s of [...sessions.values()]) destroySession(s, 'shutdown'); process.exit(0); });
+process.on('SIGTERM', () => { for (const s of [...sessions.values()]) destroySession(s, 'shutdown'); process.exit(0); });
+
+// 以前这类异常会直接把进程弄死，而 stderr 又被静默启动吞掉 → 桥「无声消失」，只能靠端口连不上发现。
+process.on('uncaughtException', e => {
+  log('[fatal] uncaughtException: ' + ((e && e.stack) || String(e)));
+});
+process.on('unhandledRejection', e => {
+  log('[fatal] unhandledRejection: ' + ((e && e.stack) || String(e)));
+});
+
+server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length + ' maxSessions=' + MAX_SESSIONS));
