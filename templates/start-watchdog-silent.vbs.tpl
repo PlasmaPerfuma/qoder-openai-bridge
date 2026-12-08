@@ -1,7 +1,9 @@
-' 无窗口启动外部守护（watchdog-bridge.cjs）。要求 node 在 PATH 里。
+' qoder-bridge watchdog silent launcher - rendered by install.ps1
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
-base = fso.GetParentFolderName(WScript.ScriptFullName)
+base = "@BASE@"
+node = "@NODE@"
+port = "@PORT@"
 logf = base & "\logs\watchdog-stdout.log"
 If fso.FileExists(logf) Then
   If fso.GetFile(logf).Size > 2097152 Then
@@ -10,6 +12,7 @@ If fso.FileExists(logf) Then
   End If
 End If
 q = Chr(34)
-line = q & "node " & q & base & "\watchdog-bridge.cjs" & q & " >> " & q & logf & q & " 2>&1" & q
+line = q & q & node & q & " " & q & base & "\watchdog-bridge.cjs" & q & " >> " & q & logf & q & " 2>&1" & q
+sh.Environment("PROCESS")("QODER_BRIDGE_PORT") = port
 sh.CurrentDirectory = base
 sh.Run "cmd /c " & line, 0, False

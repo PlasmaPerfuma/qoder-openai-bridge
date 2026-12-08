@@ -1,6 +1,25 @@
-node_modules/
-data/
+# 运行期产物
 logs/
+data/*.jsonl
+data/watchdog.pid
+data/quota.json
+data/official-usage.json
+data/effort-blocked.json
+data/config.json
+data/models-probe.json
+mcp-config.generated.json
+mcp-config.*.json
+
+# 按本机路径渲染出来的启动器（见 install.ps1 / templates）
+start-bridge-silent.vbs
+start-watchdog-silent.vbs
+
+# 现场副本 / 临时文件 / 归档
+*.bak-*
+*.corrupt-*
+*.good-*
+.tmp-*
+_archive/
+node_modules/
+HANDOFF-*.md
 *.log
-*.jsonl
-.env

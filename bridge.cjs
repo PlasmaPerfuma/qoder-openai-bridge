@@ -309,6 +309,20 @@ const CTX_BY_MODEL = (() => {
   }
   return out;
 })();
+// 每个模型的 Credits 参考倍率（同源 data/models-probe.json 的 priceFactor，等于官方模型选择器里那个 x 值）。
+// 只用于展示「这次折合多少倍率成本」，不参与扣费：官方明说 token 不能换算 credits，倍率也只是参考。
+const PRICE_BY_MODEL = (() => {
+  const out = {};
+  let probe = null;
+  try { probe = JSON.parse(fs.readFileSync(path.join(DIR, 'data', 'models-probe.json'), 'utf8')); } catch (e) {}
+  const list = (probe && ((probe.response && probe.response.models) || probe.models)) || [];
+  for (const m of list) {
+    const f = Number(m && m.priceFactor);
+    if (m && m.displayName && isFinite(f) && f > 0) out[String(m.displayName)] = f;
+  }
+  return out;
+})();
+
 const CTX_CAP = Number(process.env.QODER_CTX_CAP || 1000000);
 function contextWindowFor(model) {
   const n = Number(CTX_BY_MODEL[model]) || Number(process.env.QODER_CONTEXT_WINDOW || 0) || 200000;
@@ -327,7 +341,12 @@ const IDENTITY = [
 const log = (...a) => {
   const line = new Date().toISOString() + ' ' + a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
   console.log(line);
-  try { fs.appendFileSync(path.join(LOGDIR, 'bridge-' + new Date().toISOString().slice(0, 10) + '.log'), line + '\n'); } catch (e) {}
+  try {
+    // 文件名带端口：8790 这类测试实例不再写进生产日志（2026-12-07 那次取证就被测试实例污染过）。
+    const day = new Date().toISOString().slice(0, 10);
+    const file = path.join(LOGDIR, 'bridge-' + day + (PORT === 8788 ? '' : '-p' + PORT) + '.log');
+    fs.appendFileSync(file, line + '\n');
+  } catch (e) {}
 };
 
 
@@ -703,6 +722,7 @@ function beginTurn(sess) {
   if (sess.turn) settleTurn(sess, { text: 'ERROR: qoder turn superseded' }, 'superseded');
   return new Promise(resolve => {
     const t = { text: '', thinking: '', resolve, startedAt: Date.now(), done: false };
+    sess.lastUsage = null;   // 上一轮的真 token 不能串到这一轮
     t.timer = setTimeout(() => {
       if (sess.turn !== t) return;
       log('[watchdog] ' + sess.id + ' turn exceeded ' + WATCHDOG_MS + 'ms');
@@ -835,6 +855,7 @@ function onEvent(sess, o) {
   // 一旦收到 delta 就只认 delta 的累计（assistant 整段消息会被跳过，避免重复计）。
   if (o.type === 'stream_event' && o.event) {
     const ev = o.event;
+    if (ev.usage) noteUsage(sess, ev.usage);   // message_delta 带 credits/context_usage_ratio（token 目前恒 0）
     if (t && ev.type === 'content_block_delta' && ev.delta) {
       const d = ev.delta;
       if (d.type === 'thinking_delta' && d.thinking) { t.thinking += d.thinking; t.partial = true; streamDelta(sess, 'thinking'); }
@@ -849,11 +870,13 @@ function onEvent(sess, o) {
       if (b.type === 'text' && b.text) t.text += b.text;
       if (b.type === 'thinking' && b.thinking) t.thinking += (t.thinking ? '\n' : '') + b.thinking;
     }
+    if (o.message.usage) noteUsage(sess, o.message.usage);
     streamDelta(sess, 'thinking');
     streamDelta(sess, 'text');
     return;
   }
   if (o.type === 'result') {
+    noteUsage(sess, o.usage);
     const credits = Number(o.total_credits) || 0;
     const durMs = Number(o.duration_ms || o.duration_api_ms || 0) || 0;
     const ctxRatio = Number(o.context_usage_ratio != null ? o.context_usage_ratio : (o.usage && o.usage.context_usage_ratio));
@@ -1015,22 +1038,60 @@ function fail(res, ctx, code, msg) {
   res.end(s);
 }
 
-// usage 回传：桥拿不到上游的精确 token 数（CLI 只给 context_usage_ratio / credits / 时长），
-// prompt 用「窗口 × 占比」估，completion 用字符数估（中英混排约 3 字符/token）。
-// 只用于客户端显示与成本估算，不参与任何计费判断。
+// usage 回传。实测（2026-12-09，tests/probe-usage-events.cjs 对 Auto 发一次真请求）：
+// message_start / assistant / result 三处的 usage.input_tokens、output_tokens 全是 0，
+// 可靠的只有 context_usage_ratio=0.01841 和 credits=0.0422；官方文档也写明 token 与 credits 不可互换。
+// 所以口径是：
+//   prompt_tokens    = contextWindow × context_usage_ratio（上游给的真实占比，不是猜的）
+//   completion_tokens= 输出文本按「CJK 1 token/字、其它 3.5 字符/token」估，再乘各模型系数
+// 一旦上游开始给真 token（>0），自动优先用真值，估算退居兜底。
+const CALIB_LOG = path.join(DATA_DIR, 'usage-calib.jsonl');
+// 输出侧 token 密度系数（1 = 基线）。不同 tokenizer 对中文压缩率不同，按各模型 credits 反推的
+// 粗校准给一个小修正；只影响客户端显示，不影响任何计费。
+const OUT_CAL = {
+  'Qwen4-Max': 1.0, 'Qwen3.8-Max': 1.0, 'Qwen3.8-Flash': 1.0,
+  'DeepSeek-V4-Pro': 1.05, 'DeepSeek-Flash': 1.05, 'Step-5': 1.0,
+  'GLM-5.4': 1.0, 'GLM-5.3': 1.0, 'GLM-5.3-Flash': 1.0,
+  'Kimi-K3.1-Pro': 0.95, 'Kimi-K2.8-Preview': 0.95,
+  'MiniMax-M4': 1.05, 'MiniMax-M3.1-Flash': 1.05
+};
+function estimateTokens(s) {
+  if (!s) return 0;
+  let cjk = 0, ascii = 0;
+  for (const ch of s) { if (ch.codePointAt(0) >= 0x2e80) cjk += 1; else ascii += 1; }
+  return Math.round(cjk + ascii / 3.5);
+}
+// 上游给了真 token 就记下来（现在恒为 0，属于给未来留的口子）。
+function noteUsage(sess, u) {
+  if (!sess || !u || typeof u !== 'object') return;
+  const out = Number(u.output_tokens) || 0;
+  const inp = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+  if (inp > 0 || out > 0) sess.lastUsage = u;
+}
 function usageOf(sess, turn, ratio, credits, durMs) {
   const cw = (sess && sess.contextWindow) || 200000;
-  const prompt = ratio != null && ratio > 0 ? Math.round(cw * Math.min(ratio, 1)) : 0;
-  const chars = turn ? (String(turn.text || '').length + String(turn.thinking || '').length) : 0;
-  const completion = chars > 0 ? Math.max(1, Math.round(chars / 3)) : 0;
-  return {
-    prompt_tokens: prompt,
-    completion_tokens: completion,
-    total_tokens: prompt + completion,
-    credits: credits || 0,
-    context_usage_ratio: ratio == null ? null : ratio,
-    duration_ms: durMs || 0
-  };
+  const real = (sess && sess.lastUsage) || null;
+  const realIn = real ? (Number(real.input_tokens) || 0) + (Number(real.cache_read_input_tokens) || 0) + (Number(real.cache_creation_input_tokens) || 0) : 0;
+  const realOut = real ? (Number(real.output_tokens) || 0) : 0;
+  const prompt = realIn > 0 ? realIn : (ratio != null && ratio > 0 ? Math.round(cw * Math.min(ratio, 1)) : 0);
+  const text = turn ? (String(turn.text || '') + String(turn.thinking || '')) : '';
+  const model = (sess && sess.qoderModel) || 'unknown';
+  const cal = OUT_CAL[model] || 1;
+  const completion = realOut > 0 ? realOut : (text ? Math.max(1, Math.round(estimateTokens(text) * cal)) : 0);
+  const u = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  // 非标准字段：OpenAI 客户端会忽略，但 /usage 与排障要用。
+  if (credits > 0) {
+    u.credits = Math.round(credits * 1e6) / 1e6;
+    const f = PRICE_BY_MODEL[model];
+    if (f) u.price_factor = f;
+    u.credits_per_mtok = u.total_tokens > 0 ? Math.round(credits / (u.total_tokens / 1e6) * 100) / 100 : 0;
+    // 追加一条校准样本，将来换算法时不用再从零猜（失败不影响请求）。
+    try { fs.appendFileSync(CALIB_LOG, JSON.stringify({ at: Date.now(), model, prompt, completion, total: u.total_tokens, credits, factor: f || null, ratio: ratio == null ? null : ratio }) + '\n'); } catch (e) {}
+  }
+  if (ratio != null) u.context_usage_ratio = ratio;
+  if (durMs) u.duration_ms = durMs;
+  if (realIn > 0 || realOut > 0) u.source = 'upstream';
+  return u;
 }
 
 function finish(res, ctx, out) {
@@ -1396,11 +1457,44 @@ process.on('SIGINT', () => { for (const s of [...sessions.values()]) destroySess
 process.on('SIGTERM', () => { for (const s of [...sessions.values()]) destroySession(s, 'shutdown'); process.exit(0); });
 
 // 以前这类异常会直接把进程弄死，而 stderr 又被静默启动吞掉 → 桥「无声消失」，只能靠端口连不上发现。
+// 现在：异常一律同步落到 logs\crash.log（带完整栈），exit 再补一行死因，配 [alive] 心跳就能把
+// 「崩了 / 被 kill / 被重启」三种情况分开——2026-12-08 那次查了两小时就是因为这三样全都没有。
+function crashLog(s) {
+  try { fs.appendFileSync(path.join(LOGDIR, 'crash.log'), new Date().toISOString() + ' pid=' + process.pid + ' ' + s + '\n'); } catch (e) {}
+}
 process.on('uncaughtException', e => {
-  log('[fatal] uncaughtException: ' + ((e && e.stack) || String(e)));
+  const s = '[fatal] uncaughtException: ' + ((e && e.stack) || String(e));
+  try { log(s); } catch (err) {}
+  crashLog(s);
+  // 异常之后进程状态不可信：直接退，交给 watchdog 拉起，别留「端口在、逻辑坏」的僵尸。
+  process.exit(1);
 });
+// 未处理的 Promise 拒绝多半是单次逻辑失误，记下来继续跑：为一次回调失败把在途请求全带走不划算。
 process.on('unhandledRejection', e => {
-  log('[fatal] unhandledRejection: ' + ((e && e.stack) || String(e)));
+  const s = '[fatal] unhandledRejection: ' + ((e && e.stack) || String(e));
+  try { log(s); } catch (err) {}
+  crashLog(s);
 });
+process.on('exit', code => {
+  try { log('[exit] pid=' + process.pid + ' code=' + code + ' uptime=' + Math.round(process.uptime()) + 's'); } catch (e) {}
+});
+
+// 端口被占（另一个实例还在跑）以前会走 uncaughtException，日志里只剩一堆断线；
+// 这里明确记一行并以 2 退出，watchdog 看到端口连不通会按自己的节奏处理，不会误判健康。
+server.on('error', e => {
+  const code = (e && e.code) || '';
+  const s = '[fatal] server error ' + code + ' ' + ((e && e.message) || '');
+  try { log(s); } catch (err) {}
+  crashLog(s + ' ' + ((e && e.stack) || ''));
+  process.exit(code === 'EADDRINUSE' ? 2 : 1);
+});
+
+// 每 10 分钟一行「还活着」，带上 pid/端口/pending/RSS。没有它就没法区分「桥死了」和「桥活着但不干活」。
+const aliveTimer = setInterval(() => {
+  const live = [...sessions.values()];
+  log('[alive] pid=' + process.pid + ' port=' + PORT + ' up=' + Math.round(process.uptime() / 60) + 'm sessions=' + live.length
+    + ' pending=' + live.filter(s => s.pendingCall).length + ' rss=' + Math.round(process.memoryUsage().rss / 1048576) + 'MB');
+}, Number(process.env.QODER_ALIVE_MS || 10 * 60 * 1000));
+if (aliveTimer.unref) aliveTimer.unref();
 
 server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length + ' maxSessions=' + MAX_SESSIONS));

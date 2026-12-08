@@ -1,0 +1,28 @@
+{
+  "name": "qoder-bridge",
+  "version": "1.0.0",
+  "private": false,
+  "description": "把 Qoder CN 包装成 OpenAI 兼容的模型服务，并让它调用宿主 agent 的工具（MCP 回灌）",
+  "main": "bridge.cjs",
+  "scripts": {
+    "start": "node bridge.cjs",
+    "watchdog": "node watchdog-bridge.cjs",
+    "smoke": "node tests/test-smoke.cjs 8788 qoder-auto \"回答两个字：好的\"",
+    "probe:usage": "node tests/probe-usage-events.cjs"
+  },
+  "keywords": [
+    "qoder",
+    "openai-compatible",
+    "mcp",
+    "llm-proxy",
+    "agent",
+    "deepseek-harness"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "os": [
+    "win32"
+  ],
+  "license": "MIT"
+}

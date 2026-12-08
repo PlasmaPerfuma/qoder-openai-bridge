@@ -131,19 +131,38 @@ async function restart(reason) {
   log('[watchdog] after restart: ok=' + after.ok + (after.error ? ' err=' + after.error : '') + (after.status ? ' status=' + after.status : ''));
 }
 
+// 开机自启时守护比桥先起来是常态（Run 里两条同时执行 + 桥冷启动几秒），
+// 这段宽限期内只观察不计数，避免一开机就把正在启动的桥 taskkill 掉再拉一遍。
+const WARMUP_MS = Number(process.env.QODER_WATCHDOG_WARMUP_MS || 180000);
+// 两次重启之间至少隔这么久；否则「拉起→还没 listen→又判失败」会滚成重启风暴。
+const RESTART_COOLDOWN_MS = Number(process.env.QODER_WATCHDOG_COOLDOWN_MS || 60000);
+
 (async () => {
-  log('[watchdog] start pid=' + process.pid + ' port=' + PORT + ' interval=' + INTERVAL + 'ms dryrun=' + DRYRUN);
+  log('[watchdog] start pid=' + process.pid + ' port=' + PORT + ' interval=' + INTERVAL + 'ms dryrun=' + DRYRUN
+    + ' warmup=' + Math.round(WARMUP_MS / 1000) + 's');
   let fails = 0;
+  let lastRestart = 0;
+  const startedAt = Date.now();
   for (;;) {
     const r = await ping();
+    const warming = Date.now() - startedAt < WARMUP_MS;
     if (r.ok) {
       if (fails >= 2) log('[watchdog] recovered (ok) after ' + fails + ' fails');
+      if (fails && warming) log('[watchdog] bridge is up (warmup done) after ' + fails + ' miss(es)');
       fails = 0;
+    } else if (warming) {
+      log('[watchdog] waiting for bridge (warmup, not counted)' + (r.error ? ' ' + r.error : ''));
     } else {
       fails += 1;
       log('[watchdog] healthz FAIL #' + fails + (r.error ? ' ' + r.error : '') + (r.status ? ' status=' + r.status : ''));
       if (fails >= 2) {
-        await restart(fails + ' consecutive healthz failures');
+        const since = Date.now() - lastRestart;
+        if (since < RESTART_COOLDOWN_MS) {
+          log('[watchdog] last restart ' + Math.round(since / 1000) + 's ago -> cooldown, skip (still failing)');
+        } else {
+          await restart(fails + ' consecutive healthz failures');
+          lastRestart = Date.now();
+        }
         fails = 0;
       }
     }
