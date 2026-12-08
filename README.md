@@ -138,6 +138,7 @@ Codex CLI 之类的客户端见 `examples/codex.config.toml`。
 | GET | `/`、`/healthz` | 存活与状态：sessions / pending / align 计数 / caps |
 | GET | `/v1/models` | 模型列表 |
 | POST | `/v1/chat/completions` | 主入口，`stream:true` 走 SSE |
+| POST | `/v1/embeddings` | 默认本地确定性向量（1024 维）；设 `QODER_EMBED_UPSTREAM` 则透传给任何 OpenAI 兼容服务 |
 | GET | `/v1/usage`、`/v1/credits`、`/usage` | 额度视图（日 / 周 / 月、滚动窗口、官方缓存） |
 | POST | `/v1/usage/refresh` | 主动刷官方额度 |
 
@@ -150,9 +151,10 @@ Qoder CLI 的 usage 事件里 **token 全是 0**，只有 `credits` 和 `context
 - `prompt_tokens` = `contextWindow × context_usage_ratio`（真实占比锚点，不是猜的）
 - `completion_tokens` = 输出文本估算 ×模型系数（CJK 1 token/字、其它 3.5 字符/token）
 - 同时回传 `credits`、`price_factor`、`credits_per_mtok`、`context_usage_ratio`、`duration_ms`
+- 缓存命中：DSH 按 OpenAI 口径显示 `input = prompt_tokens - cached_tokens`，所以桥额外回传 `prompt_tokens_details.cached_tokens`。上游不给明细，这里按**同一会话上一轮已经进过上下文的那段**估算（前缀没被压缩改写时，上游 prefix cache 命中的正是它），命中估算时带 `cache_source: "estimated-prefix"`，首轮/换 key 后为 0
 - 校准样本写 `data/usage-calib.jsonl`；若上游某天真的给了 token（`>0`），直接用真值（`usage.source = "upstream"`）
 
-**不要拿这里的 token 做计费**，它只用于客户端估算上下文占用与展示。
+**不要拿这里的 token 做计费**，它只用于客户端估算上下文占用与展示；信用点以 `credits` 为准。
 
 ## 环境变量
 
@@ -174,6 +176,10 @@ Qoder CLI 的 usage 事件里 **token 全是 0**，只有 `credits` 和 `context
 | `QODER_SYS_CAP` | 60000 | system prompt 上限 |
 | `QODER_CONTEXT_WINDOW` / `QODER_CTX_CAP` | 200000 / 1000000 | 上下文窗口与封顶 |
 | `QODER_MAX_IMAGE_BYTES` | 8388608 | 单图上限 |
+| `QODER_REPLAY_IMAGES` | 4 | 重放时最多附几张历史图片 |
+| `QODER_REPLAY_IMG_BUDGET` | 12MB | 重放图片总预算 |
+| `QODER_EMBED_DIM` | 1024 | 本地 embedding 维度 |
+| `QODER_EMBED_UPSTREAM` / `QODER_EMBED_KEY` | — | 透传 `/v1/embeddings` 的上游地址与 key |
 | `QODER_ALIVE_MS` | 600000 | `[alive]` 心跳间隔 |
 | `QODER_WATCHDOG_INTERVAL_MS` / `QODER_WATCHDOG_TIMEOUT_MS` | 60000 / 8000 | 守护探测间隔 / 超时 |
 | `QODER_WATCHDOG_DRYRUN` | — | `1` 只记日志不动手 |
@@ -199,7 +205,7 @@ watchdog-bridge.cjs     外部守护：/healthz 探测 + 重启
 install.ps1             安装：渲染启动器 + 登记自启 + 启动并验证
 start-bridge.cmd        有窗口启动（调试）
 templates/              静默启动器模板（install.ps1 渲染成 start-*-silent.vbs）
-tests/                  冒烟脚本 + 上游事件探针
+tests/                  冒烟脚本 + 上游事件探针（interrupt / usage）
 examples/               DSH provider / Codex 配置示例
 data.example.json       data/config.json 的模板（CLI 与 worker mjs 路径）
 watch-align.mjs         align 统计复核小工具
@@ -213,9 +219,22 @@ logs/                   按天日志 / crash.log / watchdog.log
 
 - 只支持 **Windows**：依赖 Qoder CN 的 Electron CLI 与本机路径。
 - Qoder CLI 的 token 字段不可用，usage 是估算（见上）。
-- 历史图片在重放里只留文字占位。
+- 真打断是 **杀 worker**：CLI 的 `control_request/interrupt` 在 `-p` 流式模式下不回包也不生效（`tests/probe-interrupt.cjs` 实测），所以 abort 走 `killWorkerKeepHistory` 并保留 `resumeSid` 预热，下一轮 fast path 免重放；代价是 CLI 侧那条被打断的 user 仍算「未答」，续问时它可能顺带补完。
+- 历史图片在重放里最多附最近 4 张（总预算 12MB），更早的只留 `[图N]` 文字占位；图片同时落盘 `data/images/<sha1>.<ext>`。
+- `/v1/embeddings` 默认是 hash-trick 向量：确定性、离线，但没有真正的语义泛化能力，只适合去重/粗排。
 - 一个会话一个 worker；换模型/工具集/cwd 会重启 worker（约 14s）。
 - 桥依赖 Qoder CLI 的内部接口（`stream-json`、MCP 工具注入），CLI 大版本升级后可能需要跟进。
+
+## License
+
+## 自检与 CI
+
+```bash
+node --check bridge.cjs      # 语法
+node bridge.cjs --selftest   # 纯函数断言（不需要 Qoder CLI、不占端口）
+```
+
+`.github/workflows/ci.yml` 在 Windows 与 Ubuntu 的 Node 22 上跑这两步，外加 `install.ps1` 的语法解析。真正打上游的测试需要本机登录态，不进 CI。
 
 ## License
 
