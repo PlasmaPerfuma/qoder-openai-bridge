@@ -3,6 +3,7 @@ const http = require('http');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = Number(process.env.QODER_BRIDGE_PORT || 8788);
 const DIR = __dirname;
@@ -484,15 +485,30 @@ function textOnly(c) {
 
 // 历史重放专用：图片块不能静默变成 "[image_url]"，要明确告诉模型「这里原本有图，但没随重放传过来」，
 // 否则模型会以为自己看过那张图，凭文字猜内容。
-function historyText(c) {
+// imgCtx 存在时顺手把历史里的图片收集起来（带全局编号），重放时按编号重新附图：
+// 编号写在正文里，图片本体跟在重放消息后面，模型就能把 [图3] 和实际像素对上。
+function historyText(c, imgCtx) {
   if (typeof c === 'string') return c;
   if (c == null) return '';
   if (!Array.isArray(c)) return JSON.stringify(c);
   const parts = [];
   for (const b of c) {
     if (!b) continue;
-    if (typeof b.text === 'string') parts.push(b.text);
-    else if (b.type === 'image_url' || b.type === 'image') parts.push('[图片：历史记录里有 1 张图，但重放只传文字，你看不到它]');
+    if (typeof b.text === 'string') { parts.push(b.text); continue; }
+    if (b.type !== 'image_url' && b.type !== 'image') continue;
+    const u = typeof b.image_url === 'string' ? b.image_url
+      : (b.image_url && b.image_url.url) ? b.image_url.url
+        : (typeof b.url === 'string' ? b.url : '');
+    if (imgCtx) {
+      imgCtx.n += 1;
+      const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(u || '');
+      if (m) imgCtx.imgs.push({ n: imgCtx.n, media_type: m[1].toLowerCase(), data: m[2] });
+      else if (/^https?:\/\//i.test(u || '')) imgCtx.imgs.push({ n: imgCtx.n, url: u });
+      else imgCtx.imgs.push({ n: imgCtx.n, bad: true });
+      parts.push('[图' + imgCtx.n + ']');
+    } else {
+      parts.push('[图片：历史记录里有 1 张图，但本次没有随消息传过来]');
+    }
   }
   return parts.join('\n');
 }
@@ -515,11 +531,39 @@ function imagePartsOf(c) {
 }
 
 const MAX_IMG_BYTES = Number(process.env.QODER_MAX_IMAGE_BYTES || 8 * 1024 * 1024);
+// 图片落盘：Qoder 自己的会话文件只存 OSS 预签名 URL（~30 天过期，还不一定可复读），
+// 所以桥在收到请求时就把字节按 sha1 存一份，重放历史时直接从本地取，不依赖上游。
+const IMG_DIR = path.join(DIR, 'data', 'images');
+const EXT_BY_TYPE = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+function saveImage(buf, media_type) {
+  const mt = String(media_type || 'image/png').toLowerCase();
+  const ext = EXT_BY_TYPE[mt] || 'bin';
+  const sha1 = crypto.createHash('sha1').update(buf).digest('hex');
+  const f = path.join(IMG_DIR, sha1 + '.' + ext);
+  try {
+    fs.mkdirSync(IMG_DIR, { recursive: true });
+    if (!fs.existsSync(f)) fs.writeFileSync(f, buf);
+  } catch (e) { log('[img] save failed ' + e.message); }
+  return { sha1, path: f, ext, media_type: mt };
+}
+function loadSavedImage(sha1) {
+  for (const ext of ['png', 'jpg', 'webp', 'gif', 'bin']) {
+    const f = path.join(IMG_DIR, sha1 + '.' + ext);
+    try { const b = fs.readFileSync(f); return { buf: b, media_type: Object.keys(EXT_BY_TYPE).find(k => EXT_BY_TYPE[k] === ext) || 'image/png' }; } catch (e) {}
+  }
+  return null;
+}
 // 远端图片必须先取回 base64：CLI 的 image block 走 base64 最稳
 async function materializeImages(imgs) {
   const out = [];
   for (const im of imgs) {
-    if (im.data) { out.push({ media_type: im.media_type || 'image/png', data: im.data }); continue; }
+    if (im.data) {
+      const buf = Buffer.from(im.data, 'base64');
+      if (buf.length > MAX_IMG_BYTES) { log('[img] too large ' + buf.length + 'B -> dropped'); continue; }
+      const meta = saveImage(buf, im.media_type || 'image/png');
+      out.push({ media_type: meta.media_type, data: im.data, sha1: meta.sha1, saved: meta.path });
+      continue;
+    }
     try {
       const r = await Promise.race([
         fetch(im.url, { redirect: 'follow' }),
@@ -529,7 +573,8 @@ async function materializeImages(imgs) {
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length > MAX_IMG_BYTES) { log('[img] too large ' + buf.length + 'B -> dropped'); continue; }
       const ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() || 'image/png';
-      out.push({ media_type: ct, data: buf.toString('base64') });
+      const meta = saveImage(buf, ct);
+      out.push({ media_type: meta.media_type, data: buf.toString('base64'), sha1: meta.sha1, saved: meta.path });
     } catch (e) {
       log('[img] fetch failed (' + e.message + ') -> dropped ' + String(im.url).slice(0, 120));
     }
@@ -537,8 +582,40 @@ async function materializeImages(imgs) {
   return out;
 }
 
+// 重放时把最近几张历史图片作为真 image block 补上（base64）。
+// 文本里已经写了 [图N]，这里按编号顺序附本体，模型才能对上号。
+const REPLAY_IMGS = Number(process.env.QODER_REPLAY_IMAGES || 4);
+const REPLAY_IMG_BUDGET = Number(process.env.QODER_REPLAY_IMG_BUDGET || 12 * 1024 * 1024);
+async function replayImages(collected) {
+  if (!Array.isArray(collected) || !collected.length) return { imgs: [], label: '' };
+  const picked = [];
+  let budget = REPLAY_IMG_BUDGET;
+  for (let i = collected.length - 1; i >= 0 && picked.length < REPLAY_IMGS; i--) {
+    const c = collected[i];
+    let buf = null, mt = '';
+    if (c.data) {
+      buf = Buffer.from(c.data, 'base64'); mt = c.media_type || 'image/png';
+    } else if (c.url) {
+      try {
+        const r = await Promise.race([fetch(c.url, { redirect: 'follow' }), new Promise((_, j) => setTimeout(() => j(new Error('timeout 15s')), 15000))]);
+        if (!r.ok) { log('[img] replay fetch HTTP ' + r.status + ' skip [图' + c.n + ']'); continue; }
+        buf = Buffer.from(await r.arrayBuffer());
+        mt = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() || 'image/png';
+      } catch (e) { log('[img] replay fetch failed ' + e.message + ' skip [图' + c.n + ']'); continue; }
+    }
+    if (!buf || buf.length > MAX_IMG_BYTES || buf.length > budget) { log('[img] replay skip [图' + c.n + '] size=' + (buf ? buf.length : 0)); continue; }
+    budget -= buf.length;
+    const meta = saveImage(buf, mt);
+    picked.push({ n: c.n, media_type: meta.media_type, data: buf.toString('base64') });
+  }
+  picked.reverse();
+  if (!picked.length) return { imgs: [], label: '' };
+  log('[img] replay attach ' + picked.length + ' image(s): ' + picked.map(x => '[图' + x.n + ']').join(','));
+  return { imgs: picked, label: '（历史图片按编号附在本条消息后面：' + picked.map(x => '[图' + x.n + ']').join(' ') + '）\n' };
+}
+
 // 把 DSH 的历史压成一段可读 transcript（给 CLI 补上下文用）
-function transcriptOf(msgs, cap, msgCap) {
+function transcriptOf(msgs, cap, msgCap, imgCtx) {
   const out = [];
   let total = 0;
   for (const m of msgs) {
@@ -546,7 +623,7 @@ function transcriptOf(msgs, cap, msgCap) {
     const role = String(m.role || '');
     if (role === 'system') continue;
     if (isNoiseMsg(m)) continue;
-    let c = String(historyText(m.content) || '').trim();
+    let c = String(historyText(m.content, imgCtx) || '').trim();
     if (!c) continue;
     if (c.length > msgCap) c = c.slice(0, msgCap) + ' …(截断)';
     const label = role === 'user' ? 'USER' : role === 'assistant' ? 'ASSISTANT' : role === 'tool' ? 'TOOL RESULT' : role.toUpperCase();
@@ -620,6 +697,33 @@ function killWorkerKeepHistory(sess, why) {
   if (w) {
     log('[worker] kill ' + sess.id + ' (' + why + ')');
     try { w.kill(); } catch (e) {}
+  }
+}
+
+// ---------- 客户端取消：真的停掉上游 ----------
+// 探针结论（tests/probe-interrupt.cjs，2026-12-08 实测）：
+//   - stdin 发 {"type":"control_request","request":{"subtype":"interrupt"}}（带/不带 session_id、
+//     subtype/type 两种写法）都收不到 control_response，本轮照常跑完 → 该 handler 只在
+//     Qoder 桌面端那种常驻 controller 通道里生效，-p 流式输入模式没有接线；
+//   - 给 CLI 发 SIGINT 会直接退出进程（code=null sig=SIGINT）。
+// 所以「真打断」只能杀 worker：CLI 进程一退，它到云端的那条流就断了，上游随之停止计费。
+// killWorkerKeepHistory 保留 sigs/sysHash/replayDone 与 resumeSid → 下一轮 --resume 挂回同一会话，
+// 既不重放上下文，也不丢历史；代价只有一次 CLI 冷启（~3s，用 prewarm 提前起好抵消）。
+function abortTurn(sess, why) {
+  const t = sess.turn;
+  if (!t) { release(sess); return; }
+  if (t.aborted) return;
+  t.aborted = true;
+  log('[abort] ' + sess.id + ' ' + why + ' -> kill worker (real interrupt)');
+  killWorkerKeepHistory(sess, why + ' (abort)');
+  settleTurn(sess, { text: '', aborted: true }, why);
+  // 提前把下一个 worker 起好：客户端取消后通常马上重发，冷启不该由用户等
+  if (sess.resumeSid && !sess.dead) {
+    setTimeout(() => {
+      if (sess.dead || sess.turn || sess.worker) return;
+      log('[abort] ' + sess.id + ' prewarm resume=' + sess.resumeSid.slice(0, 8));
+      try { spawnWorker(sess); } catch (e) { log('[abort] prewarm failed: ' + e.message); }
+    }, 500);
   }
 }
 
@@ -882,6 +986,12 @@ function onEvent(sess, o) {
     const ctxRatio = Number(o.context_usage_ratio != null ? o.context_usage_ratio : (o.usage && o.usage.context_usage_ratio));
     if (isFinite(ctxRatio)) lastContextRatio = ctxRatio;
     if (credits > 0 && !o.is_error) recordCredits({ at: Date.now(), credits, model: currentModel || 'unknown', contextRatio: isFinite(ctxRatio) ? ctxRatio : null });
+    if (t && t.aborted) {
+      if (t.abortTimer) clearTimeout(t.abortTimer);
+      log('[interrupt] ' + sess.id + ' cancelled turn ended credits=' + credits);
+      settleTurn(sess, { text: '', aborted: true }, 'aborted');
+      return;
+    }
     log('[result] ' + sess.id + ' turns=' + o.num_turns + ' credits=' + o.total_credits + ' model=' + (o.modelUsage ? Object.keys(o.modelUsage).join(',') : '?'));
     // 失败时 CLI 会把错误串塞进 result（subtype=error_during_execution / is_error=true）。
     // 以前原样当正文发回去，DSH 那边就成了一段"模型回答：inference.remoteChat.stream failed (400)…"，
@@ -1079,6 +1189,22 @@ function usageOf(sess, turn, ratio, credits, durMs) {
   const cal = OUT_CAL[model] || 1;
   const completion = realOut > 0 ? realOut : (text ? Math.max(1, Math.round(estimateTokens(text) * cal)) : 0);
   const u = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  // DSH 的 token 阅读器按 OpenAI 口径拆分缓存：input = prompt - cached，cached 走
+  // usage.prompt_tokens_details.cached_tokens（parseChunkUsage 同时认 prompt_cache_hit_tokens）。
+  // Qoder CLI 不给 token 明细，这里按「同一会话上一轮已经进过上下文的那段」估缓存命中：
+  // 只要这一轮是接在上一轮后面（前缀没被压缩改写），上游的 prefix cache 命中的就是上一轮的上下文。
+  const prevPrompt = Number(sess && sess.lastPrompt) || 0;
+  const cachedEst = (prompt > 0 && prevPrompt > 0)
+    ? Math.min(prompt, prevPrompt)
+    : 0;
+  if (cachedEst > 0) {
+    u.prompt_tokens_details = { cached_tokens: cachedEst, cache_write_tokens: 0 };
+    u.prompt_cache_hit_tokens = cachedEst;
+    u.cache_source = 'estimated-prefix';
+  } else {
+    u.prompt_tokens_details = { cached_tokens: 0, cache_write_tokens: 0 };
+  }
+  if (sess) sess.lastPrompt = prompt;
   // 非标准字段：OpenAI 客户端会忽略，但 /usage 与排障要用。
   if (credits > 0) {
     u.credits = Math.round(credits * 1e6) / 1e6;
@@ -1092,6 +1218,62 @@ function usageOf(sess, turn, ratio, credits, durMs) {
   if (durMs) u.duration_ms = durMs;
   if (realIn > 0 || realOut > 0) u.source = 'upstream';
   return u;
+}
+
+// ---------- /v1/embeddings ----------
+// Qoder CLI 没有 embedding 接口，所以默认走本地确定性向量（hash trick + char n-gram）：
+// 零依赖、离线、同文本永远同向量，足够做去重/粗排；要真语义就把 QODER_EMBED_UPSTREAM 指向任何
+// OpenAI 兼容的 /v1/embeddings（桥原样透传，不解析）。
+const EMBED_DIM = Number(process.env.QODER_EMBED_DIM || 1024);
+function embedText(text) {
+  const v = new Float64Array(EMBED_DIM);
+  const s = String(text || '').toLowerCase();
+  const put = (tok, w) => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < tok.length; i++) { h ^= tok.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    const idx = h % EMBED_DIM;
+    const sign = (h & 1) ? 1 : -1;
+    v[idx] += sign * w;
+  };
+  // 拉丁词 + 中文单字/双字：词级给 1.0，字符 n-gram 给 0.5，兼顾语义与鲁棒性
+  const words = s.match(/[a-z0-9_]+/g) || [];
+  for (const w of words) { put('w:' + w, 1); }
+  const cjk = s.match(/[\u2e80-\u9fff\uf900-\ufaff]/g) || [];
+  for (let i = 0; i < cjk.length; i++) {
+    put('c:' + cjk[i], 0.6);
+    if (i + 1 < cjk.length) put('b:' + cjk[i] + cjk[i + 1], 1);
+  }
+  for (const w of words) {
+    for (let i = 0; i + 3 <= w.length; i++) put('t:' + w.slice(i, i + 3), 0.5);
+  }
+  let n = 0;
+  for (let i = 0; i < EMBED_DIM; i++) n += v[i] * v[i];
+  n = Math.sqrt(n) || 1;
+  return Array.from(v, x => Math.round((x / n) * 1e6) / 1e6);
+}
+async function handleEmbeddings(req, res, body) {
+  const upstream = process.env.QODER_EMBED_UPSTREAM;
+  if (upstream) {
+    try {
+      const r = await fetch(upstream.replace(/\/$/, '') + '/v1/embeddings', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(process.env.QODER_EMBED_KEY ? { Authorization: 'Bearer ' + process.env.QODER_EMBED_KEY } : {}) }, body: JSON.stringify(body) });
+      const t = await r.text();
+      res.writeHead(r.status, { 'Content-Type': 'application/json' });
+      return res.end(t);
+    } catch (e) { log('[embed] upstream failed (' + e.message + ') -> local fallback'); }
+  }
+  const raw = body && body.input;
+  const inputs = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
+  if (!inputs.length || inputs.some(x => typeof x !== 'string')) {
+    return sendJson(res, 400, { error: { message: 'input must be a string or an array of strings', type: 'invalid_request_error' } });
+  }
+  const model = String((body && body.model) || 'qoder-embed-local');
+  const data = inputs.map((t, i) => ({ object: 'embedding', index: i, embedding: embedText(t) }));
+  const tokens = inputs.reduce((a, t) => a + Math.max(1, estimateTokens(t)), 0);
+  log('[embed] ' + inputs.length + ' input(s) dim=' + EMBED_DIM + ' model=' + model);
+  return sendJson(res, 200, {
+    object: 'list', data, model,
+    usage: { prompt_tokens: tokens, total_tokens: tokens }
+  });
 }
 
 function finish(res, ctx, out) {
@@ -1200,7 +1382,7 @@ async function handleChat(req, res, body) {
       if (!ok) return fail(res, ctx, 429, 'bridge busy: too many queued requests');
       sess.sigs = sigs; sess.lastUsed = Date.now();
       sess.live = { res, ctx };
-      res.on('close', () => { if (!res.writableEnded) settleTurn(sess, { text: '', aborted: true }, 'client-abort'); });
+      res.on('close', () => { if (!res.writableEnded) abortTurn(sess, 'client-abort'); });
       const r = await beginTurn(sess);
       if (sess.live && sess.live.ctx === ctx) sess.live = null;
       if (r.aborted) { sseStop(ctx); return; }
@@ -1258,7 +1440,7 @@ async function handleChat(req, res, body) {
   res.on('close', () => {
     if (res.writableEnded) return;
     log('[abort] ' + sess.id + ' client closed');
-    if (sess.turn) settleTurn(sess, { text: '', aborted: true }, 'client-abort');
+    if (sess.turn) abortTurn(sess, 'client-abort');
     else release(sess);
   });
 
@@ -1283,12 +1465,16 @@ async function handleChat(req, res, body) {
 
       const replay = !aligned;
       let base = userBlock;
+      let replayImgs = [];
       if (replay) {
         // 重放上限跟会话窗口走：1M 窗口的模型没必要在 200k 字符处截断历史。
         const replayCap = Math.min(REPLAY_CAP, Math.max(120000, Math.round((sess.contextWindow || 200000) * 1.2)));
-        const tr = transcriptOf(prior, sess.replayDone ? SYNC_CAP : replayCap, sess.replayDone ? 6000 : REPLAY_MSG_CAP);
+        const imgCtx = { n: 0, imgs: [] };
+        const tr = transcriptOf(prior, sess.replayDone ? SYNC_CAP : replayCap, sess.replayDone ? 6000 : REPLAY_MSG_CAP, imgCtx);
+        const rep = await replayImages(imgCtx.imgs);
+        replayImgs = rep.imgs;
         if (tr) {
-          base = HISTORY_HEAD + tr + HISTORY_TAIL + userBlock;
+          base = rep.label + HISTORY_HEAD + tr + HISTORY_TAIL + userBlock;
           if (attempt === 1) alignStats.replay += 1;
           alignStats.lastKind = 'replay';
           log('[align] ' + sess.id + ' replay ' + prior.length + ' msgs ' + tr.length + ' chars (attempt ' + attempt + ', full=' + !sess.replayDone + ')');
@@ -1313,7 +1499,7 @@ async function handleChat(req, res, body) {
       }
       sess.live = { res, ctx };
       const turn = beginTurn(sess);
-      sendPrompt(sess, prompt, imgs);
+      sendPrompt(sess, prompt, replayImgs.length ? imgs.concat(replayImgs) : imgs);
       sess.sigs = sigs;
       if (replay) sess.replayDone = true;
       r = await turn;
@@ -1435,6 +1621,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'POST' && (url === '/v1/embeddings' || url === '/embeddings')) {
+    let body;
+    try { body = await readBody(req); } catch (e) { return sendJson(res, 400, { error: { message: 'invalid json body' } }); }
+    return handleEmbeddings(req, res, body);
+  }
   if (req.method === 'POST' && url === '/v1/chat/completions') {
     let body;
     try { body = await readBody(req); } catch (e) { return sendJson(res, 400, { error: { message: 'invalid json body' } }); }
@@ -1496,5 +1687,28 @@ const aliveTimer = setInterval(() => {
     + ' pending=' + live.filter(s => s.pendingCall).length + ' rss=' + Math.round(process.memoryUsage().rss / 1048576) + 'MB');
 }, Number(process.env.QODER_ALIVE_MS || 10 * 60 * 1000));
 if (aliveTimer.unref) aliveTimer.unref();
+
+// ---------- 自检（CI 用，不需要 Qoder CLI / 端口） ----------
+// 纯函数做一遍断言，任何一条不过就 exit 1。GitHub Actions 只跑这个 + node --check：
+// 真正打上游的测试需要本机登录态的 Qoder CLI，放 CI 里既不安全也不稳定。
+if (process.argv.includes('--selftest')) {
+  const fails = [];
+  const ok = (name, cond) => { if (!cond) fails.push(name); else console.log('ok  ' + name); };
+  ok('estimateTokens cjk', estimateTokens('你好') === 2);
+  ok('estimateTokens ascii', estimateTokens('hello') === 1);
+  const v1 = embedText('记忆系统 embedding test'), v2 = embedText('记忆系统 embedding test');
+  ok('embed dim', v1.length === EMBED_DIM);
+  ok('embed deterministic', JSON.stringify(v1) === JSON.stringify(v2));
+  ok('embed normalized', Math.abs(Math.sqrt(v1.reduce((a, x) => a + x * x, 0)) - 1) < 1e-4);
+  ok('sigOf stable', sigOf({ role: 'user', content: 'abc' }) === sigOf({ role: 'user', content: 'abc' }));
+  ok('sigOf differs on role', sigOf({ role: 'user', content: 'abc' }) !== sigOf({ role: 'assistant', content: 'abc' }));
+  const imgCtx = { n: 0, imgs: [] };
+  const txt = historyText([{ type: 'text', text: 'hi' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }], imgCtx);
+  ok('historyText numbers images', txt.includes('[图1]') && imgCtx.n === 1);
+  ok('transcriptOf caps', transcriptOf([{ role: 'user', content: 'x'.repeat(1000) }], 100).length < 200);
+  if (fails.length) { console.error('FAIL ' + fails.join(', ')); process.exit(1); }
+  console.log('selftest OK');
+  process.exit(0);
+}
 
 server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length + ' maxSessions=' + MAX_SESSIONS));
