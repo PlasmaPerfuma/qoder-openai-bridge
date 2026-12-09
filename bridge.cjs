@@ -39,7 +39,9 @@ const CLI = process.env.QODER_CLI || CFG.cli || firstExisting([
   'C:\\Program Files\\Qoder CN\\Qoder CN.exe'
 ]);
 const MJS = process.env.QODER_WORKER_MJS || CFG.workerMjs || (CLI ? findWorkerMjs(path.dirname(CLI)) : '');
-if (!CLI || !MJS) {
+// --selftest 只测纯函数，不碰 CLI/worker：CI 与无 Qoder 的机器上也要能跑。
+const SELFTEST = process.argv.includes('--selftest');
+if ((!CLI || !MJS) && !SELFTEST) {
   console.error('[fatal] 找不到 Qoder CN。设置 QODER_CLI / QODER_WORKER_MJS，或在 data/config.json 里写 cli / workerMjs。');
   process.exit(1);
 }
