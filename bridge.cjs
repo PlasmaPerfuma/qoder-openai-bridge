@@ -41,6 +41,9 @@ const CLI = process.env.QODER_CLI || CFG.cli || firstExisting([
 const MJS = process.env.QODER_WORKER_MJS || CFG.workerMjs || (CLI ? findWorkerMjs(path.dirname(CLI)) : '');
 // --selftest 只测纯函数，不碰 CLI/worker：CI 与无 Qoder 的机器上也要能跑。
 const SELFTEST = process.argv.includes('--selftest');
+// 传输层开关：默认 print（一会话一 CLI 进程，稳定）；QODER_TRANSPORT=daemon 走 CLI --sdk 常驻协议（原型）。
+const TRANSPORT = String(process.env.QODER_TRANSPORT || 'print').toLowerCase();
+const DAEMON_MODE = TRANSPORT === 'daemon';
 if ((!CLI || !MJS) && !SELFTEST) {
   console.error('[fatal] 找不到 Qoder CN。设置 QODER_CLI / QODER_WORKER_MJS，或在 data/config.json 里写 cli / workerMjs。');
   process.exit(1);
@@ -325,6 +328,54 @@ const PRICE_BY_MODEL = (() => {
   }
   return out;
 })();
+
+// 模型目录 key（daemon 模式的会话级 initialize 声明与目录校验按 key 认，不认 displayName）。
+// 例：displayName MiniMax-M4 -> value mmodel_latest；Qwen4-Max -> qmodel_latest。
+const MODEL_KEY_BY_NAME = (() => {
+  const out = {};
+  let probe = null;
+  try { probe = JSON.parse(fs.readFileSync(path.join(DIR, 'data', 'models-probe.json'), 'utf8')); } catch (e) {}
+  const list = (probe && ((probe.response && probe.response.models) || probe.models)) || [];
+  for (const m of list) {
+    const k = m && (m.value || m.modelId);
+    if (m && m.displayName && k) out[String(m.displayName)] = String(k);
+  }
+  return out;
+})();
+function modelKeyFor(name) { return MODEL_KEY_BY_NAME[name] || name; }
+// daemon 的 set_model / context_window 会按模型目录校验（窗口必须在 availableContextWindows 里，
+// 思考档必须在 efforts 里），不像 print 模式那样宽松 —— 所以这里先按目录把值收敛到合法档。
+const CTX_OPTS_BY_MODEL = {};
+const EFFORTS_BY_MODEL = {};
+const DISABLED_OK_BY_MODEL = {};
+(() => {
+  let probe = null;
+  try { probe = JSON.parse(fs.readFileSync(path.join(DIR, 'data', 'models-probe.json'), 'utf8')); } catch (e) {}
+  const list = (probe && ((probe.response && probe.response.models) || probe.models)) || [];
+  for (const m of list) {
+    if (!m || !m.displayName) continue;
+    const name = String(m.displayName);
+    if (Array.isArray(m.availableContextWindows) && m.availableContextWindows.length) {
+      CTX_OPTS_BY_MODEL[name] = m.availableContextWindows.map(Number).filter(n => isFinite(n) && n > 0);
+    }
+    if (Array.isArray(m.efforts)) EFFORTS_BY_MODEL[name] = m.efforts.map(x => String(x).toLowerCase());
+    DISABLED_OK_BY_MODEL[name] = !!m.supportsDisabled;
+  }
+})();
+function daemonContextWindowFor(sess) {
+  const desired = Number(sess.contextWindow) || 200000;
+  const opts = (CTX_OPTS_BY_MODEL[sess.qoderModel] || [200000, 400000, 1000000]).slice().sort((a, b) => a - b);
+  for (const c of opts) if (c >= desired) return c;
+  return opts[opts.length - 1] || desired;
+}
+function daemonEffortFor(sess) {
+  const e = sess.effort;
+  if (!e || isEffortBlocked(sess.qoderModel, e)) return null;
+  const list = EFFORTS_BY_MODEL[sess.qoderModel];
+  if (!Array.isArray(list)) return null;   // 目录没给 efforts（Auto/Fast）→ 不声明档位
+  if (e === 'none') return DISABLED_OK_BY_MODEL[sess.qoderModel] ? 'none' : null;
+  return list.includes(e) ? e : null;
+}
 
 const CTX_CAP = Number(process.env.QODER_CTX_CAP || 1000000);
 function contextWindowFor(model) {
@@ -645,7 +696,7 @@ function createSession(key, o) {
     key,
     cwd: o.cwd, qoderModel: o.qoderModel, maxTokens: o.maxTokens, baseKey: o.baseKey || '',
     contextWindow: o.contextWindow || contextWindowFor(o.qoderModel),
-    worker: null, buf: '', effort: null, cliSid: '', resumeSid: '',
+    worker: null, buf: '', effort: null, cliSid: '', resumeSid: '', daemonSid: '', daemonDrain: null, daemonDrainResolve: null,
     sigs: [], sysHash: '', replayDone: false,
     busy: false, queue: [], turn: null, pendingCall: null, stash: null,
     drifted: false, live: null,
@@ -684,6 +735,7 @@ function destroySession(sess, why) {
 }
 
 function killWorker(sess, why) {
+  if (DAEMON_MODE) { sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = ''; killWorkerKeepHistory(sess, why); return; }
   // 全量重置：锚点全清，下一个 worker 会收到完整 replay。
   // resumeSid 也一起清掉 —— 否则 replay 会叠在 CLI 自带的旧历史上，上下文成倍重复。
   sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = '';
@@ -692,6 +744,14 @@ function killWorker(sess, why) {
 
 // 只杀进程、保留历史锚点：换思考档位时用，接着用 --resume 挂回同一个 CLI 会话
 function killWorkerKeepHistory(sess, why) {
+  if (DAEMON_MODE) {
+    // daemon 模式下「杀 worker」= 关掉 daemon 里那个 session；上下文随之消失，清锚点让下一轮重放历史。
+    dropPending(sess, 'worker killed: ' + why, 'ERROR: worker killed (' + why + ')');
+    if (sess.daemonDrainResolve) sess.daemonDrainResolve();
+    closeDaemonSession(sess, why);
+    sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = ''; sess.cliSid = '';
+    return;
+  }
   const w = sess.worker;
   sess.worker = null;
   // worker 一走，它那条在等的 MCP tool 调用就永远不会被回灌了，必须就地结掉
@@ -716,6 +776,17 @@ function abortTurn(sess, why) {
   if (!t) { release(sess); return; }
   if (t.aborted) return;
   t.aborted = true;
+  if (DAEMON_MODE) {
+    log('[abort] ' + sess.id + ' ' + why + ' -> daemon session interrupt');
+    if (sess.daemonSid) {
+      // 被中断那一轮的迟到 result（error_during_execution）会被 drain 吞掉，
+      // 下一轮 sendPrompt 前等它到，避免旧轮结果落到新 turn 上。
+      daemonArmDrain(sess);
+      daemonSessionControl(sess, { type: 'interrupt', subtype: 'interrupt', cancel_queued: true }).catch(e => log('[abort] interrupt failed: ' + e.message));
+    }
+    settleTurn(sess, { text: '', aborted: true }, why);
+    return;
+  }
   log('[abort] ' + sess.id + ' ' + why + ' -> kill worker (real interrupt)');
   killWorkerKeepHistory(sess, why + ' (abort)');
   settleTurn(sess, { text: '', aborted: true }, why);
@@ -791,6 +862,20 @@ function switchEffort(sess, effort) {
   if (sess.effort === effort) return false;
   const prev = sess.effort;
   sess.effort = effort;
+  if (DAEMON_MODE) {
+    if (sess.daemonSid && sess.turn) {
+      sess.effortDeferred = true;
+      log('[effort] ' + sess.id + ' ' + (prev || 'default') + ' -> ' + (effort || 'default') + ' (daemon deferred: turn in flight)');
+      return true;
+    }
+    if (sess.daemonSid) {
+      log('[effort] ' + sess.id + ' ' + (prev || 'default') + ' -> ' + (effort || 'default') + ' (daemon: close session, next turn replays)');
+      dropPending(sess, 'effort change', 'ERROR: bridge closing daemon session for effort change');
+      closeDaemonSession(sess, 'effort ' + (effort || 'default'));
+      sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = ''; sess.cliSid = '';
+    }
+    return true;
+  }
   const had = !!sess.worker;
   if (had && sess.turn) {
     // 正在出字时不要当场杀 worker，否则这一轮的输出会被截断。收尾后再换（见 settleTurn）。
@@ -888,6 +973,211 @@ function dropPending(sess, why, text) {
 
 // ---------- worker ----------
 
+// ============================================================
+// daemon transport（QODER_TRANSPORT=daemon，原型）
+// 一个常驻 daemon（CLI MJS --sdk）持有全部会话：daemon.initialize + daemon.authenticate
+// 建连，daemon.open_session 为每个 bridge 会话开一个 session；之后 user / control_request
+// 帧带 top-level session_id 路由，输出帧同样按 session_id 分发。
+// 好处：abort 走会话级 interrupt（毫秒级、不杀进程、不丢上下文），上下文由 CLI 自己保存。
+// 默认关闭（TRANSPORT=print），验证通过前不影响生产 8788。
+// ============================================================
+const daemon = { proc: null, buf: '', ready: null, reqSeq: 0, pending: new Map(), sessions: new Map() };
+
+function daemonSend(o) {
+  if (!daemon.proc || !daemon.proc.stdin || daemon.proc.stdin.destroyed) throw new Error('daemon not running');
+  daemon.proc.stdin.write(JSON.stringify(o) + '\n');
+}
+
+function daemonControl(type, params, sessionId, timeoutMs) {
+  const rid = 'daemon-' + type + '-' + (++daemon.reqSeq);
+  const frame = { type: 'control_request', request_id: rid, request: Object.assign({ type: 'daemon.' + type }, params || {}) };
+  if (sessionId) frame.session_id = sessionId;
+  timeoutMs = timeoutMs || 30000;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { if (daemon.pending.delete(rid)) reject(new Error('daemon ' + type + ' timeout ' + timeoutMs + 'ms')); }, timeoutMs);
+    daemon.pending.set(rid, { resolve, reject, timer });
+    try { daemonSend(frame); } catch (e) { clearTimeout(timer); daemon.pending.delete(rid); reject(e); }
+  });
+}
+
+function daemonSessionControl(sess, request, timeoutMs) {
+  if (!sess || !sess.daemonSid) return Promise.reject(new Error('no daemon session'));
+  const rid = 'sess-' + (++daemon.reqSeq);
+  const frame = { type: 'control_request', request_id: rid, session_id: sess.daemonSid, request };
+  timeoutMs = timeoutMs || 10000;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { if (daemon.pending.delete(rid)) reject(new Error('daemon session request timeout')); }, timeoutMs);
+    daemon.pending.set(rid, { resolve, reject, timer });
+    try { daemonSend(frame); } catch (e) { clearTimeout(timer); daemon.pending.delete(rid); reject(e); }
+  });
+}
+
+// 中断后 CLI 会补发一条 error_during_execution 的 result；drain 把它吞掉并放行下一轮。
+function daemonArmDrain(sess) {
+  if (sess.daemonDrain) return;
+  let resolveFn = null;
+  const p = new Promise(res => { resolveFn = res; });
+  const timer = setTimeout(() => { if (sess.daemonDrainResolve) sess.daemonDrainResolve(); }, 4000);
+  sess.daemonDrain = p;
+  sess.daemonDrainResolve = () => {
+    clearTimeout(timer);
+    sess.daemonDrain = null; sess.daemonDrainResolve = null;
+    if (resolveFn) resolveFn();
+  };
+}
+
+function closeDaemonSession(sess, why) {
+  const sid = sess.daemonSid;
+  if (!sid) return;
+  sess.daemonSid = '';
+  daemon.sessions.delete(sid);
+  log('[daemon] close_session ' + sess.id + ' (' + why + ')');
+  daemonControl('close_session', {}, sid, 8000).catch(e => log('[daemon] close_session failed: ' + e.message));
+}
+
+function daemonFailAll(why) {
+  for (const [rid, p] of daemon.pending) { clearTimeout(p.timer); p.reject(new Error(why)); }
+  daemon.pending.clear();
+  const live = [...daemon.sessions.values()];
+  daemon.sessions.clear();
+  for (const sess of live) {
+    sess.daemonSid = ''; sess.worker = null;
+    sess.sigs = []; sess.sysHash = ''; sess.replayDone = false; sess.resumeSid = ''; sess.cliSid = '';
+    if (sess.daemonDrainResolve) sess.daemonDrainResolve();
+    dropPending(sess, 'daemon gone: ' + why, 'ERROR: qoder daemon ' + why);
+    if (sess.turn) settleTurn(sess, { text: 'ERROR: qoder daemon ' + why }, 'daemon-gone');
+    else release(sess);
+  }
+}
+
+function daemonOnFrame(o) {
+  if (o.type === 'control_response' && o.response && o.response.request_id) {
+    const rid = String(o.response.request_id);
+    const p = daemon.pending.get(rid);
+    if (p) {
+      daemon.pending.delete(rid); clearTimeout(p.timer);
+      if (o.response.subtype === 'success') {
+        const val = (o.response.response && typeof o.response.response === 'object') ? o.response.response : {};
+        p.resolve(Object.assign({ _session_id: o.session_id || '' }, val));
+      } else {
+        p.reject(new Error(String(o.response.error || 'daemon error') + (o.response.code ? ' (' + o.response.code + ')' : '')));
+      }
+      return;
+    }
+  }
+  const sid = o.session_id ? String(o.session_id) : '';
+  if (!sid) {
+    if (o.type === 'protocol_error') log('[daemon] protocol_error ' + JSON.stringify(o).slice(0, 200));
+    return;
+  }
+  const sess = daemon.sessions.get(sid);
+  if (!sess) return;
+  if (o.type === 'result' && sess.daemonDrainResolve) {
+    log('[daemon] drained aborted result ' + sess.id);
+    sess.daemonDrainResolve();
+    return;
+  }
+  onEvent(sess, o);
+}
+
+async function ensureDaemon() {
+  if (daemon.ready) {
+    try {
+      await daemon.ready;
+      if (daemon.proc && daemon.proc.exitCode === null) return;
+    } catch (e) {
+      try { if (daemon.proc) daemon.proc.kill(); } catch (e2) {}
+      daemon.proc = null; daemon.ready = null;
+    }
+  }
+  const proc = spawn(CLI, [MJS, '--sdk'], {
+    env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1', QODER_AGENT_SDK_DAEMON: '1' }),
+    stdio: ['pipe', 'pipe', 'pipe'], cwd: DIR
+  });
+  daemon.proc = proc; daemon.buf = '';
+  log('[daemon] spawn pid=' + (proc.pid || '?'));
+  proc.stderr.on('data', d => log('[daemon:err] ' + d.toString().trim().slice(0, 300)));
+  proc.stdin.on('error', e => log('[daemon] stdin error: ' + e.message));
+  proc.on('error', e => { log('[daemon] spawn error: ' + e.message); });
+  proc.on('exit', c => {
+    log('[daemon] exit code=' + c);
+    if (daemon.proc === proc) { daemon.proc = null; daemon.ready = null; daemonFailAll('exited (code ' + c + ')'); }
+  });
+  proc.stdout.on('data', d => {
+    daemon.buf += d.toString();
+    let i;
+    while ((i = daemon.buf.indexOf('\n')) >= 0) {
+      const line = daemon.buf.slice(0, i).trim(); daemon.buf = daemon.buf.slice(i + 1);
+      if (!line) continue;
+      let o; try { o = JSON.parse(line); } catch (e) { continue; }
+      daemonOnFrame(o);
+    }
+  });
+  const ready = (async () => {
+    const init = await daemonControl('initialize', { daemon_protocol_version: 2, sdk_version: '1.0.61', capabilities: ['multi_session_v2', 'daemon_queries_v1'] }, undefined, 60000);
+    log('[daemon] init ok version=' + String((init && init.daemon_version) || '?'));
+    const auth = await daemonControl('authenticate', { auth: { type: 'qodercli' } }, undefined, 30000);
+    if (!auth || auth.authenticated === false) throw new Error('daemon authenticate failed');
+    log('[daemon] auth ok');
+  })();
+  daemon.ready = ready;
+  try { await ready; } catch (e) {
+    log('[daemon] handshake failed: ' + e.message);
+    try { proc.kill(); } catch (e2) {}
+    if (daemon.proc === proc) { daemon.proc = null; daemon.ready = null; }
+    throw e;
+  }
+}
+
+async function openDaemonSession(sess) {
+  await ensureDaemon();
+  const cfgPath = path.join(DIR, 'mcp-config.' + sess.id + '.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    mcpServers: { bridge: { command: NODE, args: [path.join(DIR, 'mcp-bridge.cjs')], env: { BRIDGE_INTERNAL_PORT: String(PORT), BRIDGE_WORKER_ID: sess.id } } }
+  }, null, 2), 'utf8');
+  const toolNames = dshTools.map(t => 'mcp__bridge__' + t.name);
+  const args = ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json', '--include-partial-messages',
+    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 64000),
+    '--context-window', String(sess.contextWindow || 200000),
+    '--mcp-config', cfgPath, '--permission-mode', 'bypass_permissions',
+    '--tools', ...(toolNames.length ? toolNames : [''])];
+  if (sess.effort && !isEffortBlocked(sess.qoderModel, sess.effort)) args.push('--reasoning-effort', sess.effort);
+  log('[daemon] open_session ' + sess.id + ' model=' + sess.qoderModel + ' effort=' + (sess.effort || 'default') + ' cwd=' + sess.cwd + ' tools=' + toolNames.length);
+  const r = await daemonControl('open_session', { cwd: sess.cwd || DIR, worker_args: args }, undefined, 60000);
+  const sid = r && r._session_id;
+  if (!sid) throw new Error('daemon open_session returned no session_id');
+  sess.daemonSid = sid;
+  daemon.sessions.set(sid, sess);
+  // 新 daemon 会话是空上下文：清锚点让本轮走 replay（与 print 模式冷启一致）
+  sess.sigs = []; sess.sysHash = ''; sess.replayDone = false;
+  // daemon 模式下 worker_args 里的 --model 不生效（实测始终落到 Auto），模型要用会话级
+  // initialize 声明下发（model 必须是 catalog key，displayName 会报 not found）；上下文窗口与
+  // 思考档要在模型切换完成后再用 set_model 下发（同帧一起发会拿旧模型校验而报错）。
+  const modelKey = modelKeyFor(sess.qoderModel);
+  try {
+    await daemonSessionControl(sess, { type: 'initialize', subtype: 'initialize', model: modelKey, systemPrompt: IDENTITY, includePartialMessages: true }, 60000);
+    log('[daemon] initialized ' + sess.id + ' model=' + sess.qoderModel + ' key=' + modelKey);
+  } catch (e) {
+    log('[daemon] initialize failed ' + sess.id + ': ' + e.message);
+    daemon.sessions.delete(sid); sess.daemonSid = '';
+    daemonControl('close_session', {}, sid, 8000).catch(() => {});
+    throw e;
+  }
+  const ctxWin = daemonContextWindowFor(sess);
+  const eff = daemonEffortFor(sess);
+  const sm = { type: 'set_model', subtype: 'set_model', model: modelKey, contextWindow: ctxWin };
+  if (eff) sm.reasoningEffort = eff;
+  let smOk = false;
+  try { await daemonSessionControl(sess, sm, 30000); smOk = true; }
+  catch (e) {
+    log('[daemon] set_model failed ' + sess.id + ' (' + e.message + ') -> retry model only');
+    try { await daemonSessionControl(sess, { type: 'set_model', subtype: 'set_model', model: modelKey }, 30000); smOk = true; }
+    catch (e2) { log('[daemon] set_model retry failed: ' + e2.message); }
+  }
+  log('[daemon] session ' + sess.id + ' sid=' + sid.slice(0, 8) + ' ctx=' + ctxWin + ' effort=' + (sm.reasoningEffort || 'default') + (smOk ? '' : ' (fallback)'));
+  return sid;
+}
+
 function spawnWorker(sess) {
   // 每个 worker 一份 mcp-config，里面钉死自己的会话 id：
   // 这样 tool_call 回来时能按归属路由，而不是「谁在等着就给谁」。
@@ -944,7 +1234,11 @@ function spawnWorker(sess) {
   return w;
 }
 
-function ensureWorker(sess) {
+async function ensureWorker(sess) {
+  if (DAEMON_MODE) {
+    if (!sess.daemonSid || !daemon.sessions.has(sess.daemonSid)) await openDaemonSession(sess);
+    return null;
+  }
   if (sess.worker && !sess.worker.killed && sess.worker.exitCode === null) return sess.worker;
   return spawnWorker(sess);
 }
@@ -1037,7 +1331,12 @@ function sendPrompt(sess, text, images) {
     }
   }
   try {
-    sess.worker.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+    if (DAEMON_MODE) {
+      if (!sess.daemonSid) throw new Error('no daemon session');
+      daemonSend({ type: 'user', session_id: sess.daemonSid, message: { role: 'user', content } });
+    } else {
+      sess.worker.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+    }
   } catch (e) {
     log('[worker] stdin write failed ' + sess.id + ': ' + e.message);
   }
@@ -1385,6 +1684,7 @@ async function handleChat(req, res, body) {
       sess.sigs = sigs; sess.lastUsed = Date.now();
       sess.live = { res, ctx };
       res.on('close', () => { if (!res.writableEnded) abortTurn(sess, 'client-abort'); });
+      if (DAEMON_MODE && sess.daemonDrain) await sess.daemonDrain;
       const r = await beginTurn(sess);
       if (sess.live && sess.live.ctx === ctx) sess.live = null;
       if (r.aborted) { sseStop(ctx); return; }
@@ -1452,7 +1752,8 @@ async function handleChat(req, res, body) {
   try {
     let r = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
-      ensureWorker(sess);
+      if (DAEMON_MODE && sess.daemonDrain) await sess.daemonDrain;
+      await ensureWorker(sess);
       const aligned = sess.sigs.length > 0 && isPrefix(sess.sigs, sigs);
       alignStats.lastAt = Date.now();
       if (!aligned && sess.sigs.length > 0) alignStats.mismatch += 1;
@@ -1540,7 +1841,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && (url === '/healthz' || url === '/')) {
     return sendJson(res, 200, {
       ok: true,
-      sessions: [...sessions.values()].map(s => ({ id: s.id, model: s.qoderModel, busy: !!s.busy, queue: s.queue.length, worker: !!(s.worker && !s.worker.killed), seen: s.sigs.length, turns: s.turns, idleSec: Math.round((Date.now() - s.lastUsed) / 1000) })),
+      transport: TRANSPORT,
+      daemon: DAEMON_MODE ? { alive: !!(daemon.proc && daemon.proc.exitCode === null), pid: daemon.proc ? daemon.proc.pid : null, sessions: daemon.sessions.size, pending: daemon.pending.size } : undefined,
+      sessions: [...sessions.values()].map(s => ({ id: s.id, model: s.qoderModel, busy: !!s.busy, queue: s.queue.length, worker: DAEMON_MODE ? !!s.daemonSid : !!(s.worker && !s.worker.killed), seen: s.sigs.length, turns: s.turns, idleSec: Math.round((Date.now() - s.lastUsed) / 1000) })),
       pending: [...sessions.values()].filter(s => s.pendingCall).length,
       tools: dshTools.length,
       models: Object.keys(MODEL_MAP).length,
@@ -1646,8 +1949,12 @@ const sweeper = setInterval(() => {
 }, 60 * 1000);
 if (sweeper.unref) sweeper.unref();
 
-process.on('SIGINT', () => { for (const s of [...sessions.values()]) destroySession(s, 'shutdown'); process.exit(0); });
-process.on('SIGTERM', () => { for (const s of [...sessions.values()]) destroySession(s, 'shutdown'); process.exit(0); });
+function shutdownBridge() {
+  for (const s of [...sessions.values()]) destroySession(s, 'shutdown');
+  try { if (daemon.proc) daemon.proc.kill(); } catch (e) {}
+}
+process.on('SIGINT', () => { shutdownBridge(); process.exit(0); });
+process.on('SIGTERM', () => { shutdownBridge(); process.exit(0); });
 
 // 以前这类异常会直接把进程弄死，而 stderr 又被静默启动吞掉 → 桥「无声消失」，只能靠端口连不上发现。
 // 现在：异常一律同步落到 logs\crash.log（带完整栈），exit 再补一行死因，配 [alive] 心跳就能把
@@ -1669,6 +1976,7 @@ process.on('unhandledRejection', e => {
   crashLog(s);
 });
 process.on('exit', code => {
+  try { if (daemon.proc) daemon.proc.kill(); } catch (e) {}
   try { log('[exit] pid=' + process.pid + ' code=' + code + ' uptime=' + Math.round(process.uptime()) + 's'); } catch (e) {}
 });
 
@@ -1713,4 +2021,4 @@ if (process.argv.includes('--selftest')) {
   process.exit(0);
 }
 
-server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length + ' maxSessions=' + MAX_SESSIONS));
+server.listen(PORT, '127.0.0.1', () => log('bridge listening on http://127.0.0.1:' + PORT + ' pid=' + process.pid + ' models=' + Object.keys(MODEL_MAP).length + ' maxSessions=' + MAX_SESSIONS + ' transport=' + TRANSPORT));

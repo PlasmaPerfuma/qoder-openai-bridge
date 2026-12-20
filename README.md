@@ -55,6 +55,16 @@ bridge.cjs   把结果灌回挂起的 MCP 调用 → Qoder 继续生成
 9. **假死兜底**：工具结果迟迟不回 → 宽限（90s）+ TTL（30min）+ cancel 三层收口；外部 watchdog 每 60s 打 `/healthz`，连续两次失败才重启（60s 冷却、开机 180s 宽限、pid 单实例）。
 10. **可观测**：按天分日志、`logs/crash.log`（含栈）、`[alive]` 心跳（10min）、`/healthz` 里的 `align` 统计。
 
+## daemon 传输层（原型，默认关闭）
+
+设 `QODER_TRANSPORT=daemon` 时桥改用 CLI 的 `--sdk` 常驻 daemon：一个进程持有全部会话（`daemon.initialize` → `daemon.authenticate` → `daemon.open_session`），帧按顶层 `session_id` 路由。abort 走会话级 `interrupt`（毫秒级、不杀进程、上下文保留）；daemon 挂了下轮自动重启并按 DSH 历史重放。模型/上下文窗口/思考档通过会话级 `initialize` + `set_model` 下发（daemon 不认 worker_args 里的 `--model`，模型要用 `data/models-probe.json` 的 catalog key）。已知限制：内部协议（`daemon_protocol_version=2`）随 CLI 升级可能变；Auto/Fast 的 catalog 没有 efforts，daemon 下忽略 `reasoning_effort`；中途换档会关会话并在下一轮重放；单 daemon 故障影响全部会话（靠自动重启补偿）。默认仍为 `print`。
+
+```powershell
+$env:QODER_BRIDGE_PORT=8790; $env:QODER_TRANSPORT=daemon; node bridge.cjs
+node tests/test-daemon-mode.cjs 8790       # daemon 集成回归（9 项）
+node tests/probe-daemon-transport.cjs fast # 协议层探针
+```
+
 ## 快速开始
 
 前提：Windows；**Qoder CN 已安装并登录**；Node ≥ 22.13（`node --version`）。
@@ -163,6 +173,7 @@ Qoder CLI 的 usage 事件里 **token 全是 0**，只有 `credits` 和 `context
 | `QODER_BRIDGE_PORT` | 8788 | 监听端口 |
 | `QODER_CLI` | 自动探测 | Qoder CN.exe 路径 |
 | `QODER_WORKER_MJS` | 自动探测 | worker runtime mjs 路径 |
+| `QODER_TRANSPORT` | `print` | 传输层：`print`=一会话一 CLI 进程；`daemon`=单常驻 `--sdk` daemon（原型，见「daemon 传输层」） |
 | `QODER_BRIDGE_CONFIG` | `data/config.json` | 覆盖 `cli` / `workerMjs` 等 |
 | `QODER_MAX_SESSIONS` | 5 | 并发 worker 上限 |
 | `QODER_SESSION_IDLE_MS` | 600000 | 空闲多久回收 worker |
