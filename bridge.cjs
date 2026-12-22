@@ -298,20 +298,24 @@ const MODEL_MAP = {
   'qoder-glm-5.3': 'GLM-5.3',
   'qoder-glm-5.3-flash': 'GLM-5.3-Flash',
   'qoder-kimi-k3.1-pro': 'Kimi-K3.1-Pro',
-  'qoder-kimi-k2.8-preview': 'Kimi-K2.8-Preview',
+  'qoder-kimi-k2.8-preview': 'Kimi-K3.2-Flash',
   'qoder-minimax-m3.1-flash': 'MiniMax-M3.1-Flash'
 };
 
-// 模型真实上下文上限：读 probe 落盘的上游 maxInputTokens（1M/200k/180k/96k），缺省 200k；QODER_CTX_CAP 封顶。
-// 只影响 spawn 时的 --context-window（CLI 默认 200k），DSH 侧的 contextWindow 是另一份声明值。
+// 上下文窗口：优先用 catalog 的 availableContextWindows（官方可选 200k/400k/1M），取最大档；
+// 不要再拿 maxInputTokens（serverModel.max_input_tokens，常见 180k/96k）当窗口上限 —— 实测在 1M 窗口下
+// 180k 档的 Qwen3.8-Flash/MiniMax-M4、96k 档的 DeepSeek-V4-Pro、200k 档的 Auto 都能正常吃下 280k~743k tokens。
+// QODER_CTX_CAP 封顶（默认 1M）。
 const CTX_BY_MODEL = (() => {
   const out = {};
   let probe = null;
   try { probe = JSON.parse(fs.readFileSync(path.join(DIR, 'data', 'models-probe.json'), 'utf8')); } catch (e) {}
   const list = (probe && ((probe.response && probe.response.models) || probe.models)) || [];
   for (const m of list) {
-    const n = Number(m && m.maxInputTokens);
-    if (m && m.displayName && n > 0) out[String(m.displayName)] = n;
+    if (!m || !m.displayName) continue;
+    const wins = Array.isArray(m.availableContextWindows) ? m.availableContextWindows.map(Number).filter(n => isFinite(n) && n > 0) : [];
+    const n = wins.length ? Math.max(...wins) : Number(m.maxInputTokens);
+    if (n > 0) out[String(m.displayName)] = n;
   }
   return out;
 })();
@@ -1137,7 +1141,7 @@ async function openDaemonSession(sess) {
   }, null, 2), 'utf8');
   const toolNames = dshTools.map(t => 'mcp__bridge__' + t.name);
   const args = ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json', '--include-partial-messages',
-    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 64000),
+    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 128000),
     '--context-window', String(sess.contextWindow || 200000),
     '--mcp-config', cfgPath, '--permission-mode', 'bypass_permissions',
     '--tools', ...(toolNames.length ? toolNames : [''])];
@@ -1187,7 +1191,7 @@ function spawnWorker(sess) {
   }, null, 2), 'utf8');
   const toolNames = dshTools.map(t => 'mcp__bridge__' + t.name);
   const args = [MJS, '-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--include-partial-messages',
-    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 64000),
+    '-m', sess.qoderModel, '--system-prompt', IDENTITY, '--max-output-tokens', String(sess.maxTokens || 128000),
     '--context-window', String(sess.contextWindow || 200000),
     '--mcp-config', cfgPath, '--permission-mode', 'bypass_permissions',
     '--tools', ...(toolNames.length ? toolNames : [''])];
@@ -1700,7 +1704,7 @@ async function handleChat(req, res, body) {
   const cwd = (cwdMatch && cwdMatch[1]) || DIR;
   const sys = msgs.filter(m => m && m.role === 'system').map(m => textOf(m.content)).join('\n').trim();
   const toolNames = dshTools.map(t => t.name).join(',');
-  const maxTokens = Number(body.max_tokens) > 0 ? Number(body.max_tokens) : 64000;
+  const maxTokens = Number(body.max_tokens) > 0 ? Number(body.max_tokens) : 128000;
 
   // 从尾部往前找「真正的用户消息」：跳过 Time sampled / 记忆注入 / system-reminder 这类
   // 注入型 user 消息。它们被当成当前请求送进去，模型就会回上一轮的内容（输入输出错位）。

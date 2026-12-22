@@ -136,8 +136,10 @@ Codex CLI 之类的客户端见 `examples/codex.config.toml`。
 | `qoder-glm-5.3` | GLM-5.3 | 0.8 |
 | `qoder-glm-5.3-flash` | GLM-5.3-Flash | 0.1 |
 | `qoder-kimi-k3.1-pro` | Kimi-K3.1-Pro | 1.0 |
-| `qoder-kimi-k2.8-preview` | Kimi-K2.8-Preview | 0.8 |
+| `qoder-kimi-k2.8-preview` | Kimi-K3.2-Flash（目录已改名，id 保留） | 0.1 |
 | `qoder-minimax-m3.1-flash` | MiniMax-M3.1-Flash | 0.1 |
+
+上下文窗口：桥从 Qoder 模型目录的 `availableContextWindows` 取最大档（200K/400K/1M，默认 1M）；别再拿 `maxInputTokens`（180k/96k 那列）当窗口上限——实测 1M 窗口下 180k 档的 Qwen3.8-Flash 吃下 743k tokens、MiniMax-M4 吃下 281k、96k 档的 V4-Pro 吃下 283k、200k 档的 Auto 吃下 283k，全部返回 200。DSH 侧声明 `contextWindow: 1000000`、`maxTokens: 128000` 时，compaction 预留 65536 headroom 仍有充足 pressure budget（见 `tests/probe-context-limit.cjs`）。
 
 倍率读自 `data/models-probe.json` 的 `priceFactor`（与官方模型选择器同源），**只用于展示，不参与任何扣费计算**。
 
